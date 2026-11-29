@@ -175,10 +175,12 @@ import { loadCircuit, enrichModels } from './live-circuits.js';
       // 排序：先对话类（chat/completions/messages/responses），再按近 60s 用量降序，
       // 用量相同才看繁忙度；嵌入/重排这类非对话模型始终排在后面
       const rank = m => (m.dialogue ? 1 : 0);
+      const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
       const all = (d.models || []).slice().sort((a, b) =>
         rank(b) - rank(a) ||
         (b.rpm || 0) - (a.rpm || 0) ||
-        (b.busy || 0) - (a.busy || 0));
+        (b.busy || 0) - (a.busy || 0) ||
+        byName(a, b));
       const top = all.slice(0, 4);
       const rest = all.length - top.length;
       list.innerHTML = top.map(m => {

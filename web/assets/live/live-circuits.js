@@ -131,6 +131,8 @@ export function enrichModels(models){
     if((m.rpm||0) <= 0 && ((m.active||0) <= 0)){
       m.busy = 0; m.level='idle'; m.levelCn='空闲';
     }
+    // 稳定排序：份额降序、同名并列按名字，避免每轮顺序抖动导致列表/图例跳动
+    m.backends.sort((a,b)=>(b.share||0)-(a.share||0) || (a.name<b.name?-1:a.name>b.name?1:0));
     m.backendsTotal = m.backends.length;
     m.backendsBroken = broken;
     m.backendsDisabled = disabled;

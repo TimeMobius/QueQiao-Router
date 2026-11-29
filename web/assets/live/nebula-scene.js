@@ -360,8 +360,16 @@ function makeDebris(star, grey){
 function launchShip(pick,bi){
   if(!pick||!pick.stars||!pick.stars.length) return false;
   if(ships.length>44) return false;
-  if(bi==null||bi<0||bi>=pick.stars.length) bi=Math.floor(Math.random()*pick.stars.length);
-  const star=pick.stars[bi]||null;
+  let star=null;
+  if(typeof bi==='string'){
+    // 按后端名解析：星球按名字排序创建，不能用别处的数组下标
+    star=pick.stars.find(st=>st.userData.backendName===bi)||null;
+    bi=star?pick.stars.indexOf(star):-1;
+  }
+  if(bi==null||bi<0||bi>=pick.stars.length||!star){
+    bi=Math.floor(Math.random()*pick.stars.length);
+    star=pick.stars[bi]||null;
+  }
   const end=new THREE.Vector3();
   if(star) star.getWorldPosition(end); else pick.grp.getWorldPosition(end);
   const ang0=Math.random()*Math.PI*2, pts=[], N=44;
@@ -608,10 +616,8 @@ return {
   spawnFor(modelId, backendName){
     const c = clusters.get(modelId);
     if(!c) return false;
-    const backends = (c.m && c.m.backends) || [];
-    let bi = backends.findIndex(b => b && b.name === backendName);
-    if(bi < 0) bi = Math.floor(Math.random() * Math.max(1, c.stars.length));
-    launchShip(c, bi);
+    const known = (c.m && c.m.backends || []).some(b => b && b.name === backendName);
+    launchShip(c, known ? backendName : null);
     return true;
   },
   dispose(){ try{ renderer.dispose(); }catch(e){} }
