@@ -7,8 +7,10 @@ import { loadCircuit, enrichModels } from './live-circuits.js';
     const MODEL=/model="([^"]*)"/, BACKEND=/backend="([^"]*)"/;
     const lines=txt.split('\n');
     const valid=new Set();
+    // 模型白名单：有真实后端的请求序列，或健康指标里“配置承诺”的组合。
+    // 后者能覆盖“从未成功路由过”的模型/后端，避免它们的熔断状态被过滤掉。
     lines.forEach(l=>{
-      if(!l.startsWith('gpt_api_requests_total')) return;
+      if(!l.startsWith('gpt_api_requests_total') && !l.startsWith('gpt_api_model_backend_health')) return;
       const m=l.match(MODEL), b=l.match(BACKEND);
       if(!m) return;
       const model=m[1], be=b?b[1]:'';

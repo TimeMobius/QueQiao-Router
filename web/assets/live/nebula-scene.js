@@ -218,8 +218,10 @@ function rebuildClusters(models){
     for(let k=0;k<3;k++){const sp=new THREE.Sprite(new THREE.SpriteMaterial({map:GLOW,color:col,transparent:true,opacity:.12,blending:THREE.AdditiveBlending,depthWrite:false}));
       sp.position.set((PR()-.5)*.5,(PR()-.5)*.25,(PR()-.5)*.5); sp.scale.setScalar(1.2+PR()*.6); grp.add(sp); neb.push(sp);}
     const RND=rng(hash(m.id)); const stars=[];
-    const bn=Math.max(1,(m.backends||[]).length);
-    (m.backends||[]).forEach((b,bi)=>{
+    // 星球位置按后端名排序后分配：重建/顺序抖动都不会让两颗星球互换位置
+    const placed=[...(m.backends||[])].sort((a,b)=>(a.name<b.name?-1:a.name>b.name?1:0));
+    const bn=Math.max(1,placed.length);
+    placed.forEach((b,bi)=>{
       // 均匀分布在椭球内：黄金角方向 + 半径分层，保证彼此分开
       const y0=bn===1?0:1-(bi/(bn-1))*2;
       const rr=Math.sqrt(Math.max(0,1-y0*y0));
@@ -274,15 +276,29 @@ function updateClusters(models){
       const circuit = (b.circuit===undefined||b.circuit===null)?-1:b.circuit;
       const prevCircuit = s.userData.circuit===undefined?-1:s.userData.circuit;
       s.userData.circuit = circuit;
-      const failed = circuit===1 || circuit===2;   // open / half_open：熔断或探测中
+      const open = circuit===1;                    // 熔断：爆炸残骸
+      const probing = circuit===2;                 // 半开：正在探测，琥珀色脉冲
       const disabled = circuit===3;                // 配置里显式停用
+      const failed = open || probing;
 
-      if(failed || disabled){
-        // 熔断/停用：暗红残骸 + 碎屑，不再按 level 上色
-        const deadCol = failed ? 0xff6b4a : 0x6b7280;
+      if(disabled || probing){
+        // 停用：灰暗；半开：琥珀色 + 呼吸环（还不是爆炸，避免和真熔断混淆）
+        const c2 = disabled ? 0x6b7280 : 0xfbbf24;
+        s.material.color.setHex(disabled?0x1a1d22:0x2a2013);
+        s.material.emissive.setHex(c2);
+        s.material.emissiveIntensity = disabled?0.6:(1.4+0.6*Math.sin(performance.now()/300));
+        const glow0=s.children && s.children[0];
+        if(glow0 && glow0.material) glow0.material.color.setHex(c2);
+        if(disabled && !s.userData.debris) makeDebris(s, true);
+        s.scale.setScalar(disabled?0.8:0.95);
+        const belt0=s.userData.belt;
+        if(belt0 && belt0.material) belt0.material.opacity=.35;
+      } else if(open){
+        // 熔断：暗红残骸 + 碎屑
+        const deadCol = 0xff6b4a;
         s.material.color.setHex(0x2a1512);
         s.material.emissive.setHex(deadCol);
-        s.material.emissiveIntensity = failed ? 1.6 : 0.6;
+        s.material.emissiveIntensity = 1.6;
         const glow=s.children && s.children[0];
         if(glow && glow.material) glow.material.color.setHex(deadCol);
         if(!s.userData.debris) makeDebris(s);       // 首次熔断时生成残骸
@@ -318,6 +334,29 @@ function wallR(z){
     if(z<=a[1]&&z>=b[1]){const k=(z-a[1])/(b[1]-a[1]);return a[0]+k*(b[0]-a[0]);}}
   return 0.34;
 }
+/** 熔断后端：星球周围的碎屑环 + 冲击环；grey=true 用于“已停用” */
+function makeDebris(star, grey){
+  const grp=new THREE.Group();
+  const N=26, pos=new Float32Array(N*3);
+  for(let i=0;i<N;i++){
+    const a=(i/N)*Math.PI*2 + Math.random()*.25;
+    const r=.17+Math.random()*.12;
+    pos[i*3]=Math.cos(a)*r; pos[i*3+1]=(Math.random()-.5)*.06; pos[i*3+2]=Math.sin(a)*r;
+  }
+  const g=new THREE.BufferGeometry(); g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  const debris=new THREE.Points(g,new THREE.PointsMaterial({map:GLOW,color:grey?0x94a3b8:0xff8a5c,size:.06,
+    transparent:true,opacity:.85,blending:THREE.AdditiveBlending,depthWrite:false}));
+  grp.add(debris);
+  const ring=new THREE.Mesh(new THREE.TorusGeometry(.26,.006,6,40),
+    new THREE.MeshBasicMaterial({color:grey?0x94a3b8:0xff9a6a,transparent:true,opacity:.5,depthWrite:false}));
+  ring.rotation.x=Math.PI/2.1; grp.add(ring);
+  star.add(grp);
+  star.userData.debris=grp;
+  star.userData.debrisN=debris;
+  star.userData.debrisRing=ring;
+  return grp;
+}
+
 function launchShip(pick,bi){
   if(!pick||!pick.stars||!pick.stars.length) return false;
   if(ships.length>44) return false;
