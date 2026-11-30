@@ -272,6 +272,11 @@ impl DispatcherService {
         let config = self.config_manager.get_config().await;
         self.circuit_breakers.configure(config.health_check);
         let cb = Arc::new(Mutex::new(request_callback));
+        // 分发时刻的标签：接口格式与路由命中数，均为零成本（不读请求体）
+        let start_tag = crate::metrics::live::StartTag::from_endpoint(
+            endpoint,
+            routing_keys.as_ref().map(|k| k.len()).unwrap_or(0),
+        );
         let mut current_model = initial_model.to_string();
         let mut all_tried_clients = Vec::new();
         let mut fallback_chain = FallbackChain::new(&current_model);
@@ -291,6 +296,7 @@ impl DispatcherService {
                     &current_model,
                     cb.clone(),
                     &mut all_tried_clients,
+                    start_tag,
                 )
                 .await;
             // ... (后面保持不变)
@@ -387,6 +393,7 @@ impl DispatcherService {
         model_name: &str,
         request_callback: Arc<Mutex<F>>,
         tried_clients_accumulator: &mut Vec<String>,
+        tag: crate::metrics::live::StartTag,
     ) -> Result<Response, Option<String>>
     where
         F: FnMut(&ClientConfig, &str) -> Fut + Send + 'static,
@@ -398,6 +405,7 @@ impl DispatcherService {
             model_name,
             request_callback,
             tried_clients_accumulator,
+            tag,
         )
         .await
     }
@@ -423,6 +431,7 @@ impl DispatcherService {
             model_name,
             request_callback,
             tried_clients_accumulator,
+            crate::metrics::live::StartTag::from_endpoint(None, 0),
         )
         .await
     }
@@ -433,6 +442,7 @@ impl DispatcherService {
         model_name: &str,
         request_callback: Arc<Mutex<F>>,
         tried_clients_accumulator: &mut Vec<String>,
+        tag: crate::metrics::live::StartTag,
     ) -> Result<Response, Option<String>>
     where
         F: FnMut(&ClientConfig, &str) -> Fut + Send + 'static,
@@ -461,7 +471,7 @@ impl DispatcherService {
             tried_clients_accumulator.push(client.name.clone());
             debug!("Dispatching request to client: {}", client.name);
 
-            crate::metrics::live::emit_start(model_name, &client.name);
+            crate::metrics::live::emit_start(model_name, &client.name, tag);
 
             let result = {
                 let mut cb = request_callback.lock().await;
@@ -952,6 +962,7 @@ mod tests {
                 "gpt-5",
                 Arc::new(Mutex::new(request_callback)),
                 &mut tried_clients,
+                crate::metrics::live::StartTag::from_endpoint(Some("chat/completions"), 0),
             )
             .await;
 
@@ -1023,6 +1034,7 @@ mod tests {
             "MiniMax-M3",
             Arc::new(Mutex::new(request_callback)),
             &mut tried_clients,
+            crate::metrics::live::StartTag::from_endpoint(Some("chat/completions"), 0),
         )
         .await;
 

@@ -357,7 +357,7 @@ function makeDebris(star, grey){
   return grp;
 }
 
-function launchShip(pick,bi){
+function launchShip(pick,bi,meta){
   if(!pick||!pick.stars||!pick.stars.length) return false;
   if(ships.length>44) return false;
   let star=null;
@@ -387,8 +387,14 @@ function launchShip(pick,bi){
   const tg=new THREE.BufferGeometry(); tg.setAttribute('position',new THREE.BufferAttribute(new Float32Array(20*3),3));
   const trail=new THREE.Line(tg,new THREE.LineBasicMaterial({color:0x67e8f9,transparent:true,opacity:.4,blending:THREE.AdditiveBlending}));
   scene.add(mesh); scene.add(trail);
+  // 分发时刻的标签（接口格式 / 路由命中数）直接带到飞船上，用于视觉区分
+  const fmt=meta&&meta.format?meta.format:'';
+  if(fmt && !/chat\.completions|messages|responses|completions/.test(fmt)){
+    mesh.material.emissive.setHex(0xa78bfa);   // 非对话请求：淡紫色，一眼可辨
+  }
   ships.push({mesh,trail,t:0,dur:2.1+Math.random()*.7,target:pick,star,bi,history:[],prev:null,
-    esc:true,escT:0,escDur:1.35,escCurve,flight:null,exit:null,tangent:null});
+    esc:true,escT:0,escDur:1.35,escCurve,flight:null,exit:null,tangent:null,
+    format:fmt, routingHits:(meta&&meta.routing_hits)||0});
   return true;
 }
 function loop(){
@@ -613,11 +619,11 @@ function paint(h){
 init();
 return {
   /** 按真实调度事件发射飞船：优先命中指定后端，找不到退回该星云内随机星球 */
-  spawnFor(modelId, backendName){
+  spawnFor(modelId, backendName, meta){
     const c = clusters.get(modelId);
     if(!c) return false;
     const known = (c.m && c.m.backends || []).some(b => b && b.name === backendName);
-    launchShip(c, known ? backendName : null);
+    launchShip(c, known ? backendName : null, meta || null);
     return true;
   },
   dispose(){ try{ renderer.dispose(); }catch(e){} }

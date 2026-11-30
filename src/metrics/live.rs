@@ -9,11 +9,9 @@ use once_cell::sync::Lazy;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
+use std::sync::Mutex;
 
 const RECENT_CAP: usize = 200;
-const BUS_CAP: usize = 256;
 const IDLE_AFTER_MS: i64 = 10_000;
 const SAMPLE_MS: i64 = 2_000;
 const RATE_WINDOW_MS: i64 = 60_000;
@@ -23,73 +21,69 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// 单条请求的标签级元信息（来自审计 Record，不需要额外解析）。
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct RequestMeta {
-    pub ts_ms: i64,
-    pub model: String,
-    pub backend: String,
-    pub endpoint: String,
-    pub format: String,
-    pub status: i64,
-    pub latency_ms: f64,
-    pub ttft_ms: Option<f64>,
-    pub prompt_tokens: i64,
-    pub completion_tokens: i64,
-    pub ctx_bytes: i64,
-    pub multimodal: bool,
-    pub tools: bool,
-    pub tool_count: i64,
-    pub images: i64,
-    pub messages: i64,
-    pub stream: bool,
-    pub error: Option<String>,
-    pub request_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "kind")]
-pub enum LiveEvent {
-    #[serde(rename = "start")]
-    Start {
-        ts_ms: i64,
-        model: String,
-        backend: String,
-    },
-    #[serde(rename = "end")]
-    End { meta: RequestMeta },
-}
-
-static BUS: Lazy<broadcast::Sender<Arc<LiveEvent>>> = Lazy::new(|| broadcast::channel(BUS_CAP).0);
-static RECENT: Lazy<Mutex<VecDeque<Arc<RequestMeta>>>> =
-    Lazy::new(|| Mutex::new(VecDeque::with_capacity(RECENT_CAP)));
-static LAST_READ: AtomicI64 = AtomicI64::new(0);
 /// 最近 60s 的请求开始事件（驱动面板飞船）
 #[derive(Clone, Debug, Serialize)]
 pub struct StartMeta {
     pub ts_ms: i64,
     pub model: String,
     pub backend: String,
+    /// 接口格式：chat.completions / messages / responses / embeddings ...
+    pub format: &'static str,
+    /// 命中的路由键数量（路由决策的直接产物，零额外成本）
+    pub routing_hits: usize,
 }
 static RECENT_STARTS: Lazy<Mutex<VecDeque<StartMeta>>> =
     Lazy::new(|| Mutex::new(VecDeque::with_capacity(RECENT_CAP)));
+static LAST_READ: AtomicI64 = AtomicI64::new(0);
 /// 由采样器每 2s 更新的近似当前时间，热路径上避免取系统时钟。
 static NOW_MS: AtomicI64 = AtomicI64::new(0);
 
 /// 有人在看面板吗？（订阅者存在，或最近 10s 拉过快照）
 #[inline]
 pub fn active() -> bool {
-    BUS.receiver_count() > 0
-        || NOW_MS.load(Ordering::Relaxed) - LAST_READ.load(Ordering::Relaxed) < IDLE_AFTER_MS
+    NOW_MS.load(Ordering::Relaxed) - LAST_READ.load(Ordering::Relaxed) < IDLE_AFTER_MS
 }
 
-pub fn subscribe() -> broadcast::Receiver<Arc<LiveEvent>> {
-    BUS.subscribe()
+/// 分发时刻就能确定、且零成本获得的请求标签。
+#[derive(Clone, Copy, Debug)]
+pub struct StartTag {
+    /// 接口格式：由 `RequestPayload::get_endpoint()` 直接映射，不读请求体
+    pub format: &'static str,
+    /// 命中的路由键数量
+    pub routing_hits: usize,
 }
 
-/// 请求开始（调度器选定后端时调用）。
+impl StartTag {
+    /// 从 `get_endpoint()` 的返回值映射接口格式（纯 match，无分配）。
+    pub fn from_endpoint(endpoint: Option<&str>, routing_hits: usize) -> Self {
+        let format = match endpoint {
+            Some("chat/completions") => "chat.completions",
+            Some("completions") => "completions",
+            Some("messages") => "messages",
+            Some("responses") => "responses",
+            Some("embeddings") => "embeddings",
+            Some("rerank") => "rerank",
+            Some("score") => "score",
+            Some("classify") => "classify",
+            Some("systemone") => "systemone",
+            Some("audio/transcriptions") => "audio.transcriptions",
+            Some("audio/translations") => "audio.translations",
+            Some(_) => "other", // 未知 endpoint 归到固定类别，保持 &'static str
+            None => "unknown",
+        };
+        Self {
+            format,
+            routing_hits,
+        }
+    }
+}
+
+/// 请求开始（调度器选定后端、发起上游请求之前调用）。
+///
+/// 只记录**分发时刻已经存在**的信息：时间、模型、后端、接口格式、路由命中数。
+/// 全部零额外成本——不读请求体、不遍历消息、不做字符串拼接。
 #[inline]
-pub fn emit_start(model: &str, backend: &str) {
+pub fn emit_start(model: &str, backend: &str, tag: StartTag) {
     if !active() {
         return;
     }
@@ -97,35 +91,15 @@ pub fn emit_start(model: &str, backend: &str) {
         ts_ms: now_ms(),
         model: model.to_string(),
         backend: backend.to_string(),
+        format: tag.format,
+        routing_hits: tag.routing_hits,
     };
     if let Ok(mut buf) = RECENT_STARTS.lock() {
         if buf.len() >= RECENT_CAP {
             buf.pop_front();
         }
-        buf.push_back(start.clone());
+        buf.push_back(start);
     }
-    let _ = BUS.send(Arc::new(LiveEvent::Start {
-        ts_ms: start.ts_ms,
-        model: start.model,
-        backend: start.backend,
-    }));
-}
-
-/// 请求结束（审计记录构造完成后调用）。
-pub fn emit_record(meta: RequestMeta) {
-    if !active() {
-        return;
-    }
-    let arc = Arc::new(meta);
-    if let Ok(mut buf) = RECENT.lock() {
-        if buf.len() >= RECENT_CAP {
-            buf.pop_front();
-        }
-        buf.push_back(arc.clone());
-    }
-    let _ = BUS.send(Arc::new(LiveEvent::End {
-        meta: (*arc).clone(),
-    }));
 }
 
 fn recent_starts(since_ms: i64) -> Vec<StartMeta> {
@@ -135,16 +109,6 @@ fn recent_starts(since_ms: i64) -> Vec<StartMeta> {
     buf.iter()
         .filter(|m| m.ts_ms >= since_ms)
         .cloned()
-        .collect()
-}
-
-fn recent_since(since_ms: i64) -> Vec<RequestMeta> {
-    let Ok(buf) = RECENT.lock() else {
-        return Vec::new();
-    };
-    buf.iter()
-        .filter(|m| m.ts_ms >= since_ms)
-        .map(|m| (**m).clone())
         .collect()
 }
 
@@ -644,7 +608,6 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
                 && m.get("active").and_then(|v| v.as_i64()).unwrap_or(0) == 0
         })
         .count();
-    let events = recent_since(now - 60_000);
 
     serde_json::json!({
         "ready": true,
@@ -665,7 +628,6 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
             "outTok": model_rows.iter().filter_map(|m| m.get("outTok").and_then(|v| v.as_f64())).sum::<f64>().round(),
         },
         "models": model_rows,
-        "events": events,
         "starts": recent_starts(now - 60_000),
     })
 }
@@ -728,7 +690,10 @@ mod tests {
 
     #[test]
     fn inactive_emit_is_cheap_and_safe() {
-        emit_start("m", "b");
-        emit_record(RequestMeta::default());
+        emit_start(
+            "m",
+            "b",
+            StartTag::from_endpoint(Some("chat/completions"), 0),
+        );
     }
 }

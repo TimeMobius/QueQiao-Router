@@ -122,7 +122,63 @@ import { loadCircuit, enrichModels } from './live-circuits.js';
   pair.appendChild(card);
   const stageEl = card.querySelector('#nebulaStage');
   const nebula = createNebula(stageEl);
-  let lastStartTs = 0;
+  // ---- start 事件消费 ----
+  // 后端的 starts 是 append-only 的「最近 60s」缓冲，读取不会消费，
+  // 所以必须在前端去重。只用 ts_ms 比较会丢掉「同一毫秒被拆到两轮」的事件，
+  // 因此额外记录边界时刻已经发射过多少条。
+  let cursorTs = 0;        // 已消费到的最大时间戳
+  let cursorAtTs = 0;      // 该时间戳上已发射的条数
+  let bootstrapped = false;
+  const startQueue = [];   // 待发射队列：突发时排队，而不是直接丢弃
+  const QUEUE_MAX = 60;
+  const BURST_PER_DRAIN = 8;
+
+  function takeStarts(starts){
+    const list = (starts || [])
+      .filter(x => x && typeof x.ts_ms === 'number')
+      .sort((a, b) => a.ts_ms - b.ts_ms);
+
+    if (!bootstrapped) {
+      // 首帧只校准基线，不补放历史
+      if (list.length) {
+        cursorTs = list[list.length - 1].ts_ms;
+        cursorAtTs = list.filter(x => x.ts_ms === cursorTs).length;
+      }
+      bootstrapped = true;
+      return;
+    }
+
+    const fresh = [];
+    const atCursor = [];
+    list.forEach(x => {
+      if (x.ts_ms > cursorTs) fresh.push(x);
+      else if (x.ts_ms === cursorTs) atCursor.push(x);
+    });
+    // 同一毫秒里上一轮还没发射过的部分（缓冲有序，按下标续接即可）
+    for (let i = cursorAtTs; i < atCursor.length; i++) fresh.push(atCursor[i]);
+    if (!fresh.length) return;
+
+    const lastTs = fresh[fresh.length - 1].ts_ms;
+    const atLast = fresh.filter(x => x.ts_ms === lastTs).length;
+    if (lastTs > cursorTs) { cursorTs = lastTs; cursorAtTs = atLast; }
+    else cursorAtTs += atLast;
+
+    startQueue.push(...fresh);
+    if (startQueue.length > QUEUE_MAX) {
+      startQueue.splice(0, startQueue.length - QUEUE_MAX);  // 只丢最旧的
+    }
+  }
+
+  function drainStarts(){
+    if (!nebula || !startQueue.length) return;
+    const n = Math.min(BURST_PER_DRAIN, startQueue.length);
+    for (let i = 0; i < n; i++) {
+      const e = startQueue[i];
+      nebula.spawnFor(e.model, e.backend, e);   // 带上 format / routing_hits
+    }
+    startQueue.splice(0, n);
+  }
+  setInterval(drainStarts, 300);
 
   const fsBtn = card.querySelector('#nebulaFs');
   const closeBtn = card.querySelector('#nebulaClose');
@@ -160,16 +216,9 @@ import { loadCircuit, enrichModels } from './live-circuits.js';
       const d = await r.json();
       if (!d || !d.ready) return;
       enrichModels(d.models);   // 补全后端并贴熔断状态
-      // 真实调度事件 → 飞船（首帧只校准时间基线，不补放历史）
-      if (lastStartTs === 0) {
-        lastStartTs = d.ts || Date.now();
-      } else {
-        const fresh = (d.starts || []).filter(x => x.ts_ms > lastStartTs);
-        if (fresh.length) {
-          lastStartTs = Math.max(lastStartTs, ...fresh.map(x => x.ts_ms));
-          if (nebula) fresh.slice(-8).forEach(x => nebula.spawnFor(x.model, x.backend));
-        }
-      }
+      // 真实调度事件 → 飞船
+      takeStarts(d.starts);
+      drainStarts();
 
       const list = ov.querySelector('#ovList');
       // 排序：先对话类（chat/completions/messages/responses），再按近 60s 用量降序，
