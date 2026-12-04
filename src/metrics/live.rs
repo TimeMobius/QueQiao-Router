@@ -201,33 +201,23 @@ fn flatten() -> (HashMap<String, f64>, HashMap<String, f64>) {
                         .entry(key(Fam::Tps, model, backend, "", 0.0))
                         .or_insert(v);
                 }
-                "gpt_api_ttft_seconds_bucket" => {
-                    let le = labels
-                        .get("le")
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(f64::INFINITY);
-                    let v = m.get_histogram().get_bucket().iter().fold(0.0, |acc, b| {
-                        if (b.get_upper_bound() - le).abs() < 1e-9 {
-                            b.get_cumulative_count() as f64
-                        } else {
-                            acc
-                        }
-                    });
-                    values.insert(key(Fam::TtftBucket, model, backend, "", le), v);
+                // 注意：prometheus::gather() 里的家族名**不带** `_bucket` 后缀，
+                // 且 `le` 不在标签里，而在每个 bucket 的 upper_bound 上。
+                "gpt_api_ttft_seconds" => {
+                    for b in m.get_histogram().get_bucket() {
+                        values.insert(
+                            key(Fam::TtftBucket, model, backend, "", b.get_upper_bound()),
+                            b.get_cumulative_count() as f64,
+                        );
+                    }
                 }
-                "gpt_api_latency_seconds_bucket" => {
-                    let le = labels
-                        .get("le")
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(f64::INFINITY);
-                    let v = m.get_histogram().get_bucket().iter().fold(0.0, |acc, b| {
-                        if (b.get_upper_bound() - le).abs() < 1e-9 {
-                            b.get_cumulative_count() as f64
-                        } else {
-                            acc
-                        }
-                    });
-                    values.insert(key(Fam::LatBucket, model, backend, "", le), v);
+                "gpt_api_latency_seconds" => {
+                    for b in m.get_histogram().get_bucket() {
+                        values.insert(
+                            key(Fam::LatBucket, model, backend, "", b.get_upper_bound()),
+                            b.get_cumulative_count() as f64,
+                        );
+                    }
                 }
                 _ => {
                     let _ = MetricType::COUNTER;
@@ -239,7 +229,9 @@ fn flatten() -> (HashMap<String, f64>, HashMap<String, f64>) {
 }
 
 fn quantile(buckets: &[(f64, f64)], p: f64) -> Option<f64> {
-    let total = buckets.last().map(|b| b.1).unwrap_or(0.0);
+    // 取所有桶里的最大累积值：即使 +Inf 桶缺失、顺序异常或为 0，
+    // 也不会把总样本数算成 0 而整体返回 None
+    let total = buckets.iter().map(|b| b.1).fold(0.0, f64::max);
     if total <= 0.0 {
         return None;
     }
@@ -678,6 +670,20 @@ mod tests {
         let b = [(0.1, 10.0), (1.0, 20.0), (10.0, 40.0)];
         let p50 = quantile(&b, 0.5).unwrap();
         assert!(p50 >= 1.0 && p50 <= 10.0);
+    }
+
+    #[test]
+    fn quantile_survives_zero_inf_bucket() {
+        // 模拟 +Inf 桶取不到值（旧 bug）时，quantile 仍应基于其余桶给出结果
+        let b = [
+            (0.64, 72.0),
+            (1.28, 3945.0),
+            (2.56, 8000.0),
+            (f64::INFINITY, 0.0),
+        ];
+        assert!(quantile(&b, 0.95).is_some());
+        let p95 = quantile(&b, 0.95).unwrap();
+        assert!(p95 > 0.0);
     }
 
     #[test]
