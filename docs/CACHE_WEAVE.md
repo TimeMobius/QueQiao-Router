@@ -86,7 +86,50 @@ cost_i = w_p * prefill_i/median_prefill
 - 引擎探测 lazy-start，成功 8s / 失败 120s，超时 400ms；
 - 网关在途预留 lease 15s，避免 burst 内同一空闲快照被集中打爆。
 
-## 7. 测试
+## 7. v6.5：逐请求缓存校准与繁忙度约束
+
+### 7.1 逐请求校准（最小侵入）
+
+CacheWeave 仍然是纯策略模块；新增的唯一外部入口是：
+
+```rust
+cache_weave::observe_usage(model, backend, routing_keys, usage)
+```
+
+- 只在 handler 拿到最终 `usage` 后调用一次；
+- handler 先判断 `cache_weave::is_active()`，其他策略不会计算 `routing_keys`；
+- 不修改请求模型、main、dispatcher、DB 或鉴权；
+- 支持 `prompt_tokens_details.cached_tokens`、`input_tokens_details.cached_tokens` 及 `cache_read_input_tokens`。
+
+索引条目从 `timestamp` 改为 `(seen, confidence)`：
+
+- `actual < predicted`：只降低未被 actual 覆盖的已预测后缀置信度；
+- `actual >= predicted`：只确认已预测部分，不因 system/共享前缀而扩张；
+- 选路 `record` 只刷新 `seen`，不覆盖负向置信度；
+- `match_prefix` 只计 `confidence >= 50` 的连续前缀。
+
+### 7.2 hot/idle 强约束
+
+- `hot = waiting>0 || rho>=0.90`；
+- `idle = waiting==0 && rho<=0.30`；
+- 只有 hot 仍是 primary、且
+  `queue_saving > migration_prefill_cost + 500ms` 才迁到 idle；
+- 长 prompt 的高缓存 home 迁移成本高，不会被为了均衡硬迁走；
+- 同一会话 spill 后冷却 15s。
+
+### 7.3 低流量反饥饿
+
+- 维护每后端 10min 近期选择计数；
+- 仅当池整体低负载、请求是冷/新会话时，对份额低于 `0.5*fair` 的实例加一个小恢复 bonus；
+- 长缓存会话不参与，避免为了份额丢缓存。
+
+### 7.4 慢 prefill 兜底
+
+- 有引擎指标：沿用 `uncached > 16k && cache < 0.6 && S < 0.4*median`；
+- 无引擎指标：用审计 TTFT `> 3*median` 做保守兜底；
+- `slow_prefill` 在分级 fail-open 中不会被放回。
+
+## 8. 测试
 
 `cargo test --lib` 覆盖：
 

@@ -18,6 +18,7 @@ use std::time::Instant;
 use tracing::warn;
 
 use crate::{
+    client::cache_weave,
     client::proxy::{build_and_send_request, get_api_key},
     config::types::ClientConfig,
     db::records::log_non_streaming_request,
@@ -578,6 +579,16 @@ async fn process_non_streaming_response(
         });
 
         if let Some(usage) = response_body.get("usage") {
+            // v6.5：把上游真实 cached_tokens 回写给 CacheWeave 的缓存索引。
+            // 只在这一处调用；路由/策略内部状态仍完全封装在 cache_weave 模块。
+            if cache_weave::is_active() {
+                cache_weave::observe_usage(
+                    &model,
+                    &backend,
+                    payload.get_routing_keys().as_deref(),
+                    usage,
+                );
+            }
             let completion = usage
                 .get("completion_tokens")
                 .and_then(|v| v.as_u64())
