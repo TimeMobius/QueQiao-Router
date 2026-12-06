@@ -2,7 +2,8 @@
 //!
 //! 作用域与 `deterministic / random / least_connections` 相同：只接收
 //! `ClientConfig`、`routing_keys`、`ACTIVE_REQUESTS`，在 `select_clients` 内部排序。
-//! 不在 handler / main / 请求模型里埋任何 CacheWeave 专用代码。
+//! 唯一的外部钩子是 handler 在拿到最终 usage 后调用一次 `observe_usage`，
+//! 用于把上游真实 cached_tokens 回写给本模块的索引；不参与路由装配、不改请求模型。
 //!
 //! v6.4 代价函数（两条独立体验轴，不做 E2E 合成）：
 //! `cost = w_p * prefill/median + w_q * queue/median + w_d * decode_cost
@@ -61,6 +62,17 @@ const CACHE_FUTURE_WEIGHT: f64 = 0.3;
 const LONG_PROMPT_TOKENS: f64 = 16_000.0;
 /// 长 prompt 下 prefill 速率低于候选中位该比例的实例被排除（例：fp8 副本）。
 const PREFILL_GATE_RATIO: f64 = 0.4;
+/// v6.5：逐请求缓存校准的置信度阈值；低于它不再视为命中。
+const CACHE_CONF_MIN: u8 = 50;
+/// v6.5：hot/idle 分流的最小收益，避免为极小差异迁移。
+const SPILL_MARGIN_MS: f64 = 500.0;
+/// v6.5：同一会话 spill 后的冷却。
+const SPILL_COOLDOWN: Duration = Duration::from_secs(15);
+/// v6.5：hot 的 rho 阈值；idle 的 rho 阈值。
+const HOT_RHO: f64 = 0.90;
+const IDLE_RHO: f64 = 0.30;
+/// v6.5：低流量下的近期选择份额窗口。
+const RECENT_SHARE_WINDOW: Duration = Duration::from_secs(600);
 
 static INDEX: Lazy<DashMap<String, IndexShard>> = Lazy::new(DashMap::new);
 static ENGINE: Lazy<DashMap<String, EngineSnapshot>> = Lazy::new(DashMap::new);
@@ -72,6 +84,24 @@ static LAST_PICK: Lazy<DashMap<String, Instant>> = Lazy::new(DashMap::new);
 static RESERVED: Lazy<DashMap<String, Mutex<Vec<Instant>>>> = Lazy::new(DashMap::new);
 static CANDIDATES: Lazy<RwLock<Vec<ProbeTarget>>> = Lazy::new(|| RwLock::new(Vec::new()));
 static PROBER_STARTED: AtomicBool = AtomicBool::new(false);
+/// 一旦 CacheWeave 被使用过，就允许 handler 做逐请求校准；其他策略不计算 routing_keys。
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// v6.5：同一会话最近一次 hot/idle spill，避免来回抖。
+static LAST_SPILL: Lazy<DashMap<u64, Instant>> = Lazy::new(DashMap::new);
+/// v6.5：10min 近期选择计数，用于低流量反饥饿。
+static RECENT_PICKS: Lazy<DashMap<String, RecentPick>> = Lazy::new(DashMap::new);
+
+#[derive(Clone, Copy)]
+struct RecentPick {
+    since: Instant,
+    count: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CacheSlot {
+    seen: u32,
+    confidence: u8,
+}
 
 #[derive(Clone, Debug)]
 struct ProbeTarget {
@@ -81,7 +111,7 @@ struct ProbeTarget {
 
 #[derive(Default)]
 struct IndexShard {
-    map: Mutex<HashMap<u64, u32>>,
+    map: Mutex<HashMap<u64, CacheSlot>>,
 }
 
 impl IndexShard {
@@ -93,32 +123,140 @@ impl IndexShard {
         let mut matched = 0;
         for hash in chain {
             match map.get(hash) {
-                Some(ts) if now.saturating_sub(*ts) <= CACHE_TTL_SECS => matched += 1,
+                Some(slot)
+                    if now.saturating_sub(slot.seen) <= CACHE_TTL_SECS
+                        && slot.confidence >= CACHE_CONF_MIN =>
+                {
+                    matched += 1
+                }
                 _ => break,
             }
         }
         matched
     }
 
+    /// 选路时记录正向证据；不覆盖已有的负向校准置信度。
     fn record(&self, chain: &[u64], now: u32) {
         if chain.is_empty() {
             return;
         }
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > INDEX_CAP {
-            map.retain(|_, ts| now.saturating_sub(*ts) <= CACHE_TTL_SECS);
+            map.retain(|_, slot| now.saturating_sub(slot.seen) <= CACHE_TTL_SECS);
             if map.len() > INDEX_CAP {
                 map.clear();
             }
         }
         for hash in chain.iter().take(MAX_CHAIN) {
-            map.insert(*hash, now);
+            map.entry(*hash)
+                .and_modify(|slot| slot.seen = now)
+                .or_insert(CacheSlot {
+                    seen: now,
+                    confidence: 100,
+                });
+        }
+    }
+
+    /// v6.5：用上游真实 cached_tokens 校准这条前缀链。
+    ///
+    /// 保守策略：
+    /// - 只做负向裁剪（actual < predicted 时降低后缀置信度）；
+    /// - 正向只确认已经预测到的前缀，不因 actual 包含 system/共享前缀而扩张；
+    /// - actual 按完整 segment 向下取整，避免“半段命中”被当成整段。
+    fn observe(&self, chain: &[u64], lengths: &[usize], actual_tokens: f64, now: u32) {
+        if chain.is_empty() || lengths.is_empty() {
+            return;
+        }
+        let predicted = self.match_prefix(chain, now);
+        if predicted == 0 {
+            return;
+        }
+        let actual_bytes = (actual_tokens.max(0.0) * DEFAULT_BYTES_PER_TOKEN).max(0.0);
+        let mut cumulative = 0.0f64;
+        let mut covered = 0usize;
+        for len in lengths.iter().take(chain.len().min(MAX_CHAIN)) {
+            cumulative += *len as f64;
+            if cumulative <= actual_bytes + 0.01 {
+                covered += 1;
+            } else {
+                break;
+            }
+        }
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        // 正向：只确认已经预测到的段，不新增索引。
+        for hash in chain.iter().take(covered.min(predicted)) {
+            if let Some(slot) = map.get_mut(hash) {
+                slot.confidence = 100;
+                slot.seen = now;
+            }
+        }
+        // 负向：actual 未覆盖的已预测后缀降低置信度。
+        for hash in chain
+            .iter()
+            .skip(covered)
+            .take(predicted.saturating_sub(covered))
+        {
+            if let Some(slot) = map.get_mut(hash) {
+                slot.confidence = 20;
+            }
         }
     }
 
     fn cleanup(&self, now: u32) {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, ts| now.saturating_sub(*ts) <= CACHE_TTL_SECS);
+        map.retain(|_, slot| now.saturating_sub(slot.seen) <= CACHE_TTL_SECS);
+    }
+}
+
+/// v6.5：从上游 usage 中取出真实缓存命中 token（兼容 OpenAI/vLLM/Responses）。
+fn cached_tokens_from_usage(usage: &serde_json::Value) -> Option<u64> {
+    let details = usage
+        .get("prompt_tokens_details")
+        .or_else(|| usage.get("input_tokens_details"));
+    if let Some(details) = details {
+        if let Some(n) = details.get("cached_tokens").and_then(|v| v.as_u64()) {
+            return Some(n);
+        }
+    }
+    usage
+        .get("cache_read_input_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("cached_tokens").and_then(|v| v.as_u64()))
+}
+
+/// handler 侧轻量开关：只有 CacheWeave 真实参与过选路时才做校准。
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// v6.5：逐请求缓存校准入口。
+///
+/// 只被 handler 在拿到最终 usage 后调用一次；没有 routing_keys / cached_tokens
+/// 或该 backend 尚未进入 CacheWeave 索引时直接 no-op。路由策略之外不维护任何状态。
+pub fn observe_usage(
+    model: &str,
+    backend: &str,
+    routing_keys: Option<&[(String, usize, usize)]>,
+    usage: &serde_json::Value,
+) {
+    let Some(cached) = cached_tokens_from_usage(usage) else {
+        return;
+    };
+    // 未走过 CacheWeave 的后端不创建索引，避免影响其他策略。
+    if !INDEX.contains_key(backend) {
+        return;
+    }
+    let features = routing_features(model, routing_keys);
+    if features.chain.is_empty() {
+        return;
+    }
+    if let Some(shard) = INDEX.get(backend) {
+        shard.observe(
+            &features.chain,
+            &features.lengths,
+            cached as f64,
+            unix_secs(),
+        );
     }
 }
 
@@ -188,6 +326,7 @@ pub fn order(
         return (0..clients.len()).collect();
     }
 
+    ACTIVE.store(true, Ordering::Relaxed);
     ensure_prober();
     update_candidates(clients);
 
@@ -213,6 +352,8 @@ pub fn order(
         waiting: f64,
         engine_known: bool,
         active_known: bool,
+        is_hot: bool,
+        is_idle: bool,
         score: f64,
         load: f64,
         /// 配置里的 priority（用于公平/权重，不参与 cap）。
@@ -482,6 +623,14 @@ pub fn order(
         let prefill_ms = (ttft_ms - queue_ms).max(1.0);
         let engine_known = engine.is_some();
         let active_known = active_counts.and_then(|m| m.get(&client.name)).is_some();
+        let rho = (inflight / cap.max(1.0)).clamp(0.0, 2.0);
+        let uncached_tokens = (prompt_tokens * (1.0 - cache_ratio)).max(0.0);
+        let is_hot = if engine_known {
+            waiting > 0.0 || rho >= HOT_RHO
+        } else {
+            active_known && rho >= HOT_RHO
+        };
+        let is_idle = (engine_known || active_known) && waiting == 0.0 && rho <= IDLE_RHO;
 
         // 容量/prefill 门：只影响 primary，不影响 failover 顺序。
         let engine_prefill = match engine {
@@ -490,6 +639,15 @@ pub fn order(
             _ => 0.0,
         };
         let gate_ratio = if burst { 1.0 } else { CAP_GATE_RATIO };
+        let slow_prefill = uncached_tokens > LONG_PROMPT_TOKENS
+            && cache_ratio < 0.60
+            && ((median_prefill_tps > 1.0
+                && engine_prefill > 0.0
+                && engine_prefill < median_prefill_tps * PREFILL_GATE_RATIO)
+                // metrics 不可达时，用审计 TTFT 做保守兜底：只对远慢于候选中位者生效。
+                || (!engine_known
+                    && median_ttft_ms > 0.0
+                    && ttft_ms > median_ttft_ms * 3.0));
         let excluded = if inflight >= cap * gate_ratio {
             Some("over_capacity")
         } else if engine_known && waiting > 0.0 && inflight > cap {
@@ -497,18 +655,13 @@ pub fn order(
         } else if let Some(e) = engine {
             if e.kv_usage > 0.9 {
                 Some("kv_full")
-            } else if prompt_tokens * (1.0 - cache_ratio) > LONG_PROMPT_TOKENS
-                && cache_ratio < 0.60
-                && median_prefill_tps > 1.0
-                && engine_prefill > 0.0
-                && engine_prefill < median_prefill_tps * PREFILL_GATE_RATIO
-            {
-                // 只看“真正要重算的 token”；长但高命中的请求仍可放行。
-                // 例：4090 TP8 通信受限的副本，长冷 prompt prefill 只有同侪的 1/8。
+            } else if slow_prefill {
                 Some("slow_prefill")
             } else {
                 None
             }
+        } else if slow_prefill {
+            Some("slow_prefill")
         } else {
             None
         };
@@ -527,6 +680,8 @@ pub fn order(
             waiting,
             engine_known,
             active_known,
+            is_hot,
+            is_idle,
             score: 0.0,
             load,
             priority: client.priority.unwrap_or(1).max(1) as f64,
@@ -550,6 +705,14 @@ pub fn order(
     let median_prefill_ms = median_value(&known_prefill_ms).unwrap_or(1.0).max(1.0);
     let median_queue_ms = median_value(&known_queue_ms).unwrap_or(1.0).max(1.0);
     let median_decode = median_value(&known_decode).unwrap_or(30.0).max(1.0);
+    let total_recent = clients
+        .iter()
+        .map(|c| recent_picks(&c.name))
+        .sum::<u64>()
+        .max(1) as f64;
+    let low_load = burst_inflight / burst_cap.max(1.0) < 0.5;
+    let cold_request = !has_chain || cached_anchors.iter().all(|n| *n == 0);
+    let candidate_count = rows.len();
     for row in &mut rows {
         let clamp_big = |x: f64| {
             if x.is_finite() {
@@ -596,6 +759,16 @@ pub fn order(
         let mut weighted = w_p * p_cost + w_q * q_cost + w_d * d_cost + w_rho * rho + 1.5 * kv_cost
             - (if long { 0.25 } else { 0.75 }) * idle
             - 0.02 * (row.priority - 1.0);
+        // v6.5：低流量、冷请求时给近期份额不足的实例一个小恢复 bonus；
+        // 只影响 primary，不迁移长缓存会话。
+        if low_load && cold_request && row.excluded.is_none() {
+            let share = recent_picks(&row.name) as f64 / total_recent;
+            let fair = 1.0 / candidate_count.max(1) as f64;
+            if share < fair * 0.5 {
+                let deficit = ((fair - share) / fair).clamp(0.0, 1.0);
+                weighted -= 0.40 * deficit;
+            }
+        }
         if !weighted.is_finite() {
             weighted = 0.0;
         }
@@ -702,9 +875,53 @@ pub fn order(
             .then_with(|| a.name.cmp(&b.name))
     });
 
+    // v6.5：hot/idle 硬约束。只有 hot 仍排在 primary、且迁移成本小于排队收益时才迁；
+    // 长 prompt + 高 cache 的迁移成本通常更高，因此不会被为了均衡硬迁走。
+    let mut spilled = false;
+    let cooling = LAST_SPILL
+        .get(&features.session)
+        .map(|t| t.elapsed() < SPILL_COOLDOWN)
+        .unwrap_or(false);
+    if rows.len() > 1 && rows[0].is_hot && !cooling {
+        let head_queue = rows[0].queue_ms;
+        let mut best: Option<(usize, f64)> = None;
+        for (pos, row) in rows.iter().enumerate().skip(1) {
+            if !row.is_idle || row.excluded.is_some() {
+                continue;
+            }
+            let target_cached = prompt_tokens * row.cache_signal;
+            let migration_ms = if row.prefill_tps > 1.0 {
+                (prompt_tokens - target_cached).max(0.0) / row.prefill_tps * 1000.0
+            } else {
+                row.prefill_ms.max(1.0)
+            };
+            let saving_ms = head_queue - row.queue_ms;
+            if saving_ms > migration_ms + SPILL_MARGIN_MS
+                && best.map(|(_, cost)| migration_ms < cost).unwrap_or(true)
+            {
+                best = Some((pos, migration_ms));
+            }
+        }
+        if let Some((pos, migration_ms)) = best {
+            let target = rows.remove(pos);
+            let target_name = target.name.clone();
+            rows.insert(0, target);
+            LAST_SPILL.insert(features.session, Instant::now());
+            spilled = true;
+            tracing::debug!(
+                model,
+                hot = %rows[1].name,
+                target = %target_name,
+                migration_ms,
+                queue_saving_ms = head_queue - rows[0].queue_ms,
+                "cache_weave hot/idle spill"
+            );
+        }
+    }
+
     // v6.4：长 prompt 的 home 若已接近打满/有 waiting，即使缓存价值高也不能继续占 primary；
     // 只把它降为第 2 候选（保留 failover），避免“缓存把热点钉死”。
-    if has_chain && prompt_tokens > LONG_PROMPT_TOKENS && rows.len() > 1 {
+    if !spilled && has_chain && prompt_tokens > LONG_PROMPT_TOKENS && rows.len() > 1 {
         if let Some(prev) = LAST_CHOICE.get(&features.session).map(|v| v.0.clone()) {
             if let Some(pos) = rows.iter().position(|r| r.name == prev) {
                 let home_rho = rows[pos].inflight / rows[pos].cap.max(1.0);
@@ -718,7 +935,7 @@ pub fn order(
 
     // 会话粘性：v5 用加法余量（分数单位），负数分数也不会失效。
     // 长 prompt 用更大余量（重算成本随长度放大）；burst 期收紧，避免把队列压在 home。
-    if has_chain {
+    if has_chain && !spilled {
         let previous = LAST_CHOICE.get(&features.session).map(|v| v.0.clone());
         if let Some(prev) = previous {
             if let Some(pos) = rows.iter().position(|r| r.name == prev) {
@@ -729,7 +946,7 @@ pub fn order(
                     STICKY_MARGIN_SHORT
                 };
                 let home_rho = rows[pos].inflight / rows[pos].cap.max(1.0);
-                if rows[pos].waiting > 0.0 || home_rho > 0.95 {
+                if rows[pos].is_hot || rows[pos].waiting > 0.0 || home_rho >= HOT_RHO {
                     // 拥堵 home 不享受粘性，避免把队列钉在热点上。
                 } else if pos > 0 && long {
                     // 长 prompt 只在 home 未接近打满、且确实有缓存/不算慢时硬粘；
@@ -767,6 +984,7 @@ pub fn order(
 
     if let Some(best) = rows.first() {
         reserve(&best.name);
+        record_recent_pick(&best.name);
         LAST_PICK.insert(best.name.clone(), Instant::now());
         if has_chain {
             LAST_CHOICE.insert(features.session, (best.name.clone(), Instant::now()));
@@ -1334,6 +1552,35 @@ fn cold_picks(name: &str) -> u64 {
     COLD_PICKS.get(name).map(|v| *v).unwrap_or(0)
 }
 
+/// v6.5：10min 窗口内的近期选择次数，用于低流量反饥饿。
+fn recent_picks(name: &str) -> u64 {
+    let mut entry = RECENT_PICKS.entry(name.to_string()).or_insert(RecentPick {
+        since: Instant::now(),
+        count: 0,
+    });
+    if entry.since.elapsed() > RECENT_SHARE_WINDOW {
+        *entry = RecentPick {
+            since: Instant::now(),
+            count: 0,
+        };
+    }
+    entry.count
+}
+
+fn record_recent_pick(name: &str) {
+    let mut entry = RECENT_PICKS.entry(name.to_string()).or_insert(RecentPick {
+        since: Instant::now(),
+        count: 0,
+    });
+    if entry.since.elapsed() > RECENT_SHARE_WINDOW {
+        *entry = RecentPick {
+            since: Instant::now(),
+            count: 0,
+        };
+    }
+    entry.count = entry.count.saturating_add(1);
+}
+
 fn rendezvous_home(session: u64, clients: &[ClientConfig]) -> Option<usize> {
     let mut best: Option<(u64, usize)> = None;
     for (idx, client) in clients.iter().enumerate() {
@@ -1417,6 +1664,63 @@ mod tests {
             updated: Some(Instant::now()),
             ..EngineSnapshot::default()
         }
+    }
+
+    #[test]
+    fn index_observation_trims_only_uncovered_suffix() {
+        let shard = IndexShard::default();
+        let chain = [11u64, 22, 33];
+        let lengths = [1_000usize, 1_000, 1_000];
+        shard.record(&chain, 1_000);
+        assert_eq!(shard.match_prefix(&chain, 1_000), 3);
+        // 700 tokens ≈ 2240 bytes，只能覆盖前两段；第三段应被负向校准。
+        shard.observe(&chain, &lengths, 700.0, 1_000);
+        assert_eq!(shard.match_prefix(&chain, 1_000), 2);
+        // 再次选路只刷新 seen，不把负向置信度重置。
+        shard.record(&chain, 1_001);
+        assert_eq!(shard.match_prefix(&chain, 1_001), 2);
+    }
+
+    #[test]
+    fn index_observation_does_not_expand_on_positive_hit() {
+        let shard = IndexShard::default();
+        let chain = [44u64, 55, 66];
+        let lengths = [1_000usize, 1_000, 1_000];
+        shard.record(&chain[..2], 2_000);
+        // actual 很大，但只预测到两段；不能凭空把第三段记为已缓存。
+        shard.observe(&chain, &lengths, 5_000.0, 2_000);
+        assert_eq!(shard.match_prefix(&chain, 2_000), 2);
+    }
+
+    #[test]
+    fn hot_engine_yields_to_idle_without_waiting() {
+        let model = "cache-weave-unit-hot-idle";
+        let home = client("cw-hot-home", 1);
+        let alt = client("cw-idle-alt", 1);
+        let mut hot = engine(500.0, 50.0);
+        hot.max_concurrency = 10.0;
+        hot.running = 9.5;
+        hot.recent_queue_ms = 2_000.0;
+        let mut idle = engine(500.0, 50.0);
+        idle.max_concurrency = 10.0;
+        idle.recent_prefill_tps = 8_000.0;
+        idle.prefill_tps = 8_000.0;
+        ENGINE.insert("cw-hot-home".to_string(), hot);
+        ENGINE.insert("cw-idle-alt".to_string(), idle);
+        let k = vec![("short prompt".to_string(), 4_000usize, 0usize)];
+        let ord = order(&[home, alt], None, model, Some(&k));
+        assert_eq!(ord[0], 1, "hot primary must yield to an idle backend");
+    }
+
+    #[test]
+    fn cached_tokens_accepts_common_usage_shapes() {
+        let a = serde_json::json!({"prompt_tokens_details": {"cached_tokens": 123}});
+        assert_eq!(cached_tokens_from_usage(&a), Some(123));
+        let b = serde_json::json!({"input_tokens_details": {"cached_tokens": 7}});
+        assert_eq!(cached_tokens_from_usage(&b), Some(7));
+        let c = serde_json::json!({"cache_read_input_tokens": 9});
+        assert_eq!(cached_tokens_from_usage(&c), Some(9));
+        assert_eq!(cached_tokens_from_usage(&serde_json::json!({})), None);
     }
 
     #[test]

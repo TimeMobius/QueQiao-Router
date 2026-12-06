@@ -1,4 +1,5 @@
 use crate::app_error::AppError;
+use crate::client::cache_weave;
 use crate::config::types::ClientConfig;
 use crate::db::records::log_non_streaming_request;
 use crate::handlers::log_utils::{log_stream_interruption, truncate_json};
@@ -499,6 +500,19 @@ async fn stream_logger_task(
     }
 
     let upstream_error = outcome.get() == STREAM_OUTCOME_UPSTREAM_ERROR;
+    // v6.5：流式请求在最终 usage 到达后回写一次缓存校准；失败流不污染索引。
+    if !upstream_error {
+        if cache_weave::is_active() {
+            if let Some(ref usage) = captured_usage {
+                cache_weave::observe_usage(
+                    &model,
+                    &backend,
+                    payload.get_routing_keys().as_deref(),
+                    usage,
+                );
+            }
+        }
+    }
     if last_chunk.is_some() || upstream_error {
         let (db_status, db_error) = outcome_to_status(outcome.get(), false);
         let mut final_chunk = last_chunk.unwrap_or_else(|| {
