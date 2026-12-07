@@ -26,6 +26,7 @@ use serde_json::{json, Value as JsonValue};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::app_error::audit_db_unavailable;
 use crate::db::engine::DbError;
 use crate::db::records::load_payload_from;
 use crate::db::records_query::{query_records_active, ListParams};
@@ -183,7 +184,9 @@ pub async fn session_timeline(
     State(app_state): State<Arc<AppState>>,
     Query(params): Query<TimelineParams>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    let store = app_state.active_db().await;
+    let Some(store) = app_state.active_db().await else {
+        return Err(audit_db_unavailable());
+    };
 
     // 模式一：已知会话 id，精确查询。
     if let Some(session_id) = params

@@ -39,6 +39,22 @@ pub fn request_too_large_message(limit_bytes: Option<usize>) -> String {
     }
 }
 
+/// 审计库未挂载时的统一文案。
+///
+/// 触发场景：本节点以 standby 模式运行（审计库文件锁被另一实例持有），
+/// 或者刚完成接管但轮转/迁移还没就绪。
+pub const AUDIT_DB_UNAVAILABLE_MESSAGE: &str = "The audit database is not attached on this node: \
+it is running as a standby while another instance holds the database file. Failover has not \
+completed yet; retry shortly or query the node that currently holds the VIP.";
+
+/// 审计库未挂载（HTTP 503）。
+pub fn audit_db_unavailable() -> (StatusCode, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        AUDIT_DB_UNAVAILABLE_MESSAGE.to_string(),
+    )
+}
+
 /// 构建请求体超限（HTTP 413）的 OpenAI 兼容错误体。
 pub fn build_request_too_large_body(limit_bytes: Option<usize>) -> Value {
     build_error_body(&request_too_large_message(limit_bytes), "request_too_large")

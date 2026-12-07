@@ -68,7 +68,7 @@ pub fn should_rotate(active_yyyymm: i32, now: DateTime<Local>) -> bool {
 
 /// 当前 record.db 中 MAX(TimeMs) 所属的本地月份；空表/无值返回 None。
 async fn current_data_yyyymm(app_state: &Arc<AppState>) -> Option<i32> {
-    let store = app_state.active_db().await;
+    let store = app_state.active_db().await?;
     let max: Option<i64> = store
         .query_one("SELECT MAX(TimeMs) FROM records", Vec::new())
         .await
@@ -90,6 +90,12 @@ pub async fn init_rotation_state(app_state: &Arc<AppState>) {
 
 /// 轮转动作；调用方必须已持有 db_rotation_lock。
 async fn rotate_locked(app_state: &Arc<AppState>, seal_yyyymm: i32) {
+    // A standby has no store to seal and must never rename a database that the
+    // active instance is still writing.
+    let Some(old_store) = app_state.active_db().await else {
+        tracing::debug!("audit database is not attached; skipping rotation");
+        return;
+    };
     let db_path = resolve_db_path();
     // 存在性检查在 NFS 上是同步 RPC，放到阻塞线程池。
     let probe = db_path.clone();
@@ -128,7 +134,6 @@ async fn rotate_locked(app_state: &Arc<AppState>, seal_yyyymm: i32) {
         );
     }
 
-    let old_store = app_state.active_db().await;
     let writer = app_state.audit_writer.clone();
     if let Err(e) = writer.seal().await {
         error!("Failed to seal audit writer before rotation: {e}");
@@ -152,7 +157,7 @@ async fn rotate_locked(app_state: &Arc<AppState>, seal_yyyymm: i32) {
     info!("Re-initializing audit database after rotation.");
     match crate::db::init_db().await {
         Ok(new_db) => {
-            *app_state.db.write().await = new_db.clone();
+            *app_state.db.write().await = Some(new_db.clone());
             match writer.resume(new_db).await {
                 Ok(()) => {
                     let now_month = yyyymm(Local::now());

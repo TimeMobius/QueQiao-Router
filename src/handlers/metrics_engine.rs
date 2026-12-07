@@ -56,7 +56,9 @@ pub(super) async fn execute_queries(
         .map(|(_, to)| *to)
         .max()
         .unwrap_or(now.timestamp_millis());
-    let candidates = collect_shards(app_state, range_from, range_to).await;
+    let Some(candidates) = collect_shards(app_state, range_from, range_to).await else {
+        return Err(DbError::Shape("audit database is not attached".to_string()));
+    };
     let mut plans = Vec::with_capacity(queries.len());
     let mut jobs: HashMap<String, Job> = HashMap::new();
     for (query, (from, to)) in queries.iter().zip(ranges) {

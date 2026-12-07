@@ -97,6 +97,38 @@ impl DbError {
             ) | DbError::PoolTimeout(_)
         )
     }
+
+    /// Another **process** currently owns the database file.
+    ///
+    /// Turso's local (single-process) engine takes an exclusive `fcntl` lock on
+    /// the database (and WAL) file when it opens it writable and keeps it for
+    /// the lifetime of the handle. A second instance therefore cannot open the
+    /// same file at all. The driver surfaces that as a generic
+    /// [`turso::Error::Error`] carrying `"Locking error: Failed locking file
+    /// '...'. File is locked by another process"`, so the message text is the
+    /// only available signal; keep the matching in one place.
+    ///
+    /// This is deliberately **not** [`DbError::is_retryable`]: retrying the same
+    /// statement cannot help, only re-opening the database later can.
+    pub fn is_lock_contention(&self) -> bool {
+        match self {
+            DbError::Driver(
+                turso::Error::Busy(message)
+                | turso::Error::BusySnapshot(message)
+                | turso::Error::Error(message),
+            ) => {
+                let message = message.to_ascii_lowercase();
+                message.contains("locked by another process")
+                    || message.contains("locking error")
+                    || message.contains("database is locked")
+                    || message.contains("migration lock held")
+            }
+            DbError::Driver(turso::Error::IoError(kind, _)) => {
+                *kind == std::io::ErrorKind::WouldBlock
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Options used when opening a database file.
@@ -631,5 +663,37 @@ mod tests {
         drop(b);
         assert!(pool.acquire().await.is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lock_contention_is_classified_and_not_retryable() {
+        // Exactly the error a second instance gets from turso's exclusive
+        // file lock.
+        let locked = DbError::Driver(turso::Error::Error(
+            "Locking error: Failed locking file '/data/record.db'. File is locked by another \
+             process"
+                .to_string(),
+        ));
+        assert!(locked.is_lock_contention());
+        assert!(!locked.is_retryable());
+
+        let busy = DbError::Driver(turso::Error::Busy("database is locked".to_string()));
+        assert!(busy.is_lock_contention());
+
+        let migration = DbError::Driver(turso::Error::Busy(
+            "migration lock held for '/data/record.db', timed out".to_string(),
+        ));
+        assert!(migration.is_lock_contention());
+
+        // Ordinary failures must not be mistaken for "another instance is live":
+        // those still have to abort startup.
+        let shape = DbError::Shape("row shape error".to_string());
+        assert!(!shape.is_lock_contention());
+        let corrupt = DbError::Driver(turso::Error::Corrupt(
+            "database disk image is malformed".to_string(),
+        ));
+        assert!(!corrupt.is_lock_contention());
+        let not_adb = DbError::Driver(turso::Error::NotAdb("file is not a database".to_string()));
+        assert!(!not_adb.is_lock_contention());
     }
 }

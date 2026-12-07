@@ -118,6 +118,12 @@ docker run -d \
 > Turso v8，验证通过后保留 `.bak` 备份并切换到原路径；首次启动会等待迁移完成，无需手动运行
 > `--migrate-db`。请为新库和备份预留磁盘空间。详细流程见 [数据库文档](docs/DATABASE_SCHEMA.md)。
 
+> **多副本 / VIP 主备部署**: 审计库是**单写者**资源——Turso 本地引擎在打开库文件时加跨进程排他锁，
+> 同一时刻只有一个进程能写。多台机器共享同一个 `RECD_PATH` 时，只有一台应该落审计，其余节点设置
+> `AUDIT_DB_STANDBY=1`：它们照常启动并对外服务（路由请求不依赖审计库），只是把审计记录丢弃并计入
+> `dropped`，同时后台每 `AUDIT_DB_RETRY_SEC` 秒重试一次，等持有者退出后自动接管（文件锁本身就是选主，
+> 不需要把 VIP 状态告诉网关）。`/health` 的 `audit` 字段会显示 `attached` / `standby`。
+
 ---
 
 ## ⚙️ 环境变量
@@ -127,6 +133,8 @@ docker run -d \
 | `SERVER_PORT` | `8000` | 服务监听端口 |
 | `MAX_REQUEST_BODY_BYTES` | `67108864`（64 MiB） | 请求体大小上限（字节）。Axum 默认仅 2 MiB，多轮 Agent 会话（全量历史 + 内联 base64 图片）会提前触发 413；该值需高于客户端侧预算之和。未设置、非法或 `0` 时回退默认值，详见[请求体大小上限](#-请求体大小上限) |
 | `RECD_PATH` | `sqlite:./record.db` | 审计库路径（兼容 `sqlite:` 前缀）；Docker 镜像默认为 `sqlite:./logs/record.db` |
+| `AUDIT_DB_STANDBY` | `false` | 审计库被其他实例持有时是否以 standby 模式启动（多副本 VIP 部署设为 `1`）；默认关闭，单实例下「库被锁」直接失败更安全 |
+| `AUDIT_DB_RETRY_SEC` | `5` | standby 模式下重试打开审计库的间隔（秒，1–300） |
 | `DB_ROTATION_CHECK_INTERVAL_SEC` | `60` | 数据库轮转检查间隔（秒） |
 | `DB_FTS_OPTIMIZE_AT` | `04:00` | FTS `OPTIMIZE INDEX` 每日执行时刻（本地时区，`HH:MM`）；`off` 关闭 |
 | `DB_FTS_OPTIMIZE_INTERVAL_SEC` | 未设置 | 显式设置时改用固定间隔语义（秒）；`0` 关闭。默认不设置，按 `DB_FTS_OPTIMIZE_AT` 每日执行 |

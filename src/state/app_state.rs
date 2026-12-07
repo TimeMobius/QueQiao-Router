@@ -13,9 +13,11 @@ pub struct AppState {
     pub config_manager: Arc<ConfigManager>,
     pub client_manager: Arc<ClientManager>,
     pub dispatcher_service: DispatcherService,
-    /// Active audit database. Rotation swaps the `Arc`; writers hold the read
-    /// guard for the duration of a write so rotation cannot rename mid-write.
-    pub db: RwLock<Arc<AuditStore>>,
+    /// Active audit database; `None` while this node is a standby that has not
+    /// acquired the audit file lock yet. Rotation swaps the `Arc`; writers hold
+    /// the read guard for the duration of a write so rotation cannot rename
+    /// mid-write.
+    pub db: RwLock<Option<Arc<AuditStore>>>,
     pub audit_writer: Arc<AuditWriter>,
     pub db_rotation_lock: Mutex<()>,
     pub models_cache: ModelsCache,
@@ -28,7 +30,7 @@ impl AppState {
     pub fn new(
         config_manager: Arc<ConfigManager>,
         client_manager: Arc<ClientManager>,
-        db: Arc<AuditStore>,
+        db: Option<Arc<AuditStore>>,
         audit_writer: Arc<AuditWriter>,
     ) -> Self {
         let dispatcher_service =
@@ -55,7 +57,15 @@ impl AppState {
 
     /// Clone the active store for read-only use. Safe across rotation: the
     /// returned `Arc` keeps the old inode alive until the query finishes.
-    pub async fn active_db(&self) -> Arc<AuditStore> {
+    ///
+    /// `None` means no audit database is attached (standby mode): callers that
+    /// need data must degrade explicitly instead of querying an empty database.
+    pub async fn active_db(&self) -> Option<Arc<AuditStore>> {
         self.db.read().await.clone()
+    }
+
+    /// Whether an audit database is currently attached to this process.
+    pub async fn audit_attached(&self) -> bool {
+        self.db.read().await.is_some()
     }
 }

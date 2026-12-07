@@ -2,6 +2,7 @@
 //!
 //! Registered only when `ENABLE_TEST_API=1`; never part of the public router.
 
+use crate::app_error::audit_db_unavailable;
 use axum::{
     extract::State,
     http::StatusCode,
@@ -155,7 +156,9 @@ pub async fn insert_record(
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
-    let store = app_state.active_db().await;
+    let Some(store) = app_state.active_db().await else {
+        return Err(audit_db_unavailable());
+    };
     let row = store
         .query_one(
             "SELECT id FROM records WHERE RequestId = ?",
@@ -175,6 +178,9 @@ pub async fn insert_record(
 pub async fn reset_records(
     State(app_state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    if !app_state.audit_attached().await {
+        return Err(audit_db_unavailable());
+    }
     let deleted = app_state
         .audit_writer
         .reset()
@@ -186,7 +192,9 @@ pub async fn reset_records(
 pub async fn stats(
     State(app_state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let store = app_state.active_db().await;
+    let Some(store) = app_state.active_db().await else {
+        return Err(audit_db_unavailable());
+    };
     let row = store
         .query_one(
             "SELECT COUNT(*), MIN(TimeMs), MAX(TimeMs) FROM records",

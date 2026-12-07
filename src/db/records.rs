@@ -2,7 +2,7 @@ use axum::http::HeaderMap;
 use chrono::Local;
 use serde_json::Value;
 use std::sync::Arc;
-use tracing::error;
+use tracing::{debug, error};
 
 use crate::config::types::AuditLogConfig;
 use crate::db::engine::{DbError, Value as DbValue};
@@ -100,12 +100,17 @@ pub async fn log_request(
     crate::db::rotate_if_needed(app_state, record.time_ms).await;
     let item = AuditItem { record, payload };
     if app_state.audit_writer.enqueue(item).await {
-        Ok(())
-    } else {
-        Err(DbError::Shape(
-            "audit write queue is full; record dropped".to_string(),
-        ))
+        return Ok(());
     }
+    if !app_state.audit_attached().await {
+        // standby 期间丢弃是**预期**行为（计数见 `db_write_dropped` 与 `/health`），
+        // 不要在每个请求上打 ERROR 刷日志。
+        debug!("audit database is not attached (standby); record dropped");
+        return Ok(());
+    }
+    Err(DbError::Shape(
+        "audit write queue is full; record dropped".to_string(),
+    ))
 }
 
 fn search_text(record: &Record) -> String {
@@ -260,7 +265,7 @@ pub struct StoredPayload {
 }
 
 pub async fn load_payload(app_state: &Arc<AppState>, record_id: i64) -> Option<StoredPayload> {
-    let store = app_state.active_db().await;
+    let store = app_state.active_db().await?;
     load_payload_from(&store, record_id).await
 }
 

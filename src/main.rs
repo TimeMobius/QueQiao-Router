@@ -22,6 +22,19 @@ mod check_api_auth {
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// 是否允许在审计库被其他实例持有时以 standby 模式启动。
+///
+/// 默认关闭：单实例部署里「库被锁」通常意味着误启动了第二个进程，直接失败
+/// 比静默降级更安全。多副本 VIP 部署显式设置 `AUDIT_DB_STANDBY=1`。
+fn audit_standby_enabled() -> bool {
+    std::env::var("AUDIT_DB_STANDBY").ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -77,12 +90,38 @@ fn main() {
         let config = config_manager.get_config().await;
         let client_manager = Arc::new(ClientManager::new(config.connection_pool));
 
-        let db = init_db()
-            .await
-            .expect("Failed to initialize audit database");
-        let audit_writer = AuditWriter::start(db.clone(), WriterConfig::default())
-            .await
-            .expect("Failed to start audit writer");
+        // 审计库是「单写者」资源：turso 本地引擎在 open 时对库文件加跨进程
+        // 排他锁。多副本部署时只有拿到锁的那台能落审计，其余节点按
+        // `AUDIT_DB_STANDBY=1` 进入 standby：不退出、照常对外服务，审计记录
+        // 丢弃，后台持续重试并自动接管（见 `db::standby`）。
+        let db = match init_db().await {
+            Ok(db) => Some(db),
+            Err(error) if audit_standby_enabled() => {
+                if error.is_lock_contention() {
+                    tracing::warn!(
+                        %error,
+                        "audit database is held by another instance; starting in standby mode"
+                    );
+                    println!(
+                        "Audit database is locked by another instance: serving in standby mode."
+                    );
+                } else {
+                    tracing::error!(
+                        %error,
+                        "cannot open the audit database; starting in standby mode and retrying"
+                    );
+                    println!("Audit database unavailable: serving in standby mode.");
+                }
+                None
+            }
+            Err(error) => panic!("Failed to initialize audit database: {error}"),
+        };
+        let audit_writer = match db.clone() {
+            Some(store) => AuditWriter::start(store, WriterConfig::default())
+                .await
+                .expect("Failed to start audit writer"),
+            None => AuditWriter::start_unattached(WriterConfig::default()),
+        };
         println!("Audit database and writer initialized.");
 
         let app_state = Arc::new(AppState::new(
@@ -95,12 +134,18 @@ fn main() {
 
         init_rotation_state(&app_state).await;
 
+        // standby 节点：后台等锁释放并接管（锁本身就是选主原语）。
+        if !app_state.audit_attached().await {
+            db::standby::spawn_attach(app_state.clone());
+        }
+
         // 启动时后台预热 active 分片的派生汇总；未完成前查询自动回退到扫描路径。
         {
             let state = app_state.clone();
             tokio::spawn(async move {
-                let store = state.active_db().await;
-                db::warm_active_rollup(&store).await;
+                if let Some(store) = state.active_db().await {
+                    db::warm_active_rollup(&store).await;
+                }
             });
         }
 
@@ -204,8 +249,9 @@ fn main() {
                         let wait_ms = u64::try_from(next - now).unwrap_or(0);
                         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
                         let _lock = rollup_state.db_rotation_lock.lock().await;
-                        let store = rollup_state.active_db().await;
-                        db::warm_active_rollup(&store).await;
+                        if let Some(store) = rollup_state.active_db().await {
+                            db::warm_active_rollup(&store).await;
+                        }
                         tracing::info!("nightly active rollup build finished");
                     }
                 });
@@ -252,7 +298,9 @@ fn main() {
 
 /// 执行一次 FTS `OPTIMIZE INDEX` 并记录耗时。
 async fn optimize_fts_once(state: &Arc<AppState>) {
-    let store = state.active_db().await;
+    let Some(store) = state.active_db().await else {
+        return;
+    };
     let started = std::time::Instant::now();
     match store.optimize_fts().await {
         Ok(()) => tracing::info!(

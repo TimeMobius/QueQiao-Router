@@ -137,6 +137,11 @@ pub struct AuditWriter {
     stats: Arc<WriterStats>,
     handle: Mutex<Option<JoinHandle<()>>>,
     cfg: WriterConfig,
+    /// `false` only while this writer was started without a database and has not
+    /// been promoted yet. A rotation `seal` must **not** clear it: during the
+    /// rename/reopen window records have to keep queueing (they are flushed by
+    /// the following `resume`), not be dropped.
+    attached: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AuditWriter {
@@ -145,47 +150,66 @@ impl AuditWriter {
         // history, so time it: a regression here used to hide behind a single
         // "writer initialized" line printed minutes later.
         let started = Instant::now();
-        let next_id = next_id(&store).await?;
+        let next_id_value = next_id(&store).await?;
         let next_id_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if next_id_ms >= SLOW_NEXT_ID_MS {
             tracing::warn!(
                 elapsed_ms = next_id_ms,
-                next_id,
+                next_id = next_id_value,
                 "audit writer id lookup is slow; `records` is probably being scanned instead of \
                  read through the rowid index"
             );
         } else {
             tracing::info!(
                 elapsed_ms = next_id_ms,
-                next_id,
+                next_id = next_id_value,
                 "audit writer id lookup resolved"
             );
         }
 
+        let writer = Self::spawn(Some(store), next_id_value, cfg);
+        tracing::info!(
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "audit writer task started"
+        );
+        Ok(writer)
+    }
+
+    /// Start with **no** database attached (a standby node that lost the DB file
+    /// lock to the active instance).
+    ///
+    /// The writer task is live from the first millisecond so the queue, the
+    /// stats and the response path behave normally; every record enqueued while
+    /// unattached is counted as dropped. [`AuditWriter::resume`] attaches the
+    /// database when this node is promoted.
+    pub fn start_unattached(cfg: WriterConfig) -> Arc<Self> {
+        tracing::info!("audit writer started without a database (standby)");
+        Self::spawn(None, 0, cfg)
+    }
+
+    fn spawn(store: Option<Arc<AuditStore>>, next_id_value: i64, cfg: WriterConfig) -> Arc<Self> {
         let (data_tx, data_rx) = mpsc::channel(cfg.queue_capacity);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
         let stats = Arc::new(WriterStats::default());
         let task_stats = stats.clone();
         let task_cfg = cfg.clone();
+        let attached = Arc::new(std::sync::atomic::AtomicBool::new(store.is_some()));
         let handle = tokio::spawn(run(
-            Some(store),
-            next_id,
+            store,
+            next_id_value,
             data_rx,
             ctrl_rx,
             task_stats,
             task_cfg,
         ));
-        tracing::info!(
-            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "audit writer task started"
-        );
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             data_tx,
             ctrl_tx,
             stats,
             handle: Mutex::new(Some(handle)),
             cfg,
-        }))
+            attached,
+        })
     }
 
     pub fn config(&self) -> &WriterConfig {
@@ -200,6 +224,12 @@ impl AuditWriter {
 
     pub async fn enqueue(&self, item: AuditItem) -> bool {
         self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+        if !self.attached.load(Ordering::Relaxed) {
+            // standby: drop immediately instead of filling the queue and then
+            // blocking requests on `enqueue_timeout`.
+            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         match self.data_tx.try_send(item) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(item)) => {
@@ -243,7 +273,13 @@ impl AuditWriter {
             .send(WriterCmd::Resume(store, tx))
             .await
             .map_err(|_| DbError::Closed)?;
-        rx.await.map_err(|_| DbError::Closed)?
+        let result = rx.await.map_err(|_| DbError::Closed)?;
+        if result.is_ok() {
+            // The run loop has already swapped the store before acking, so from
+            // here on every enqueue is written instead of dropped.
+            self.attached.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     pub async fn reset(&self) -> Result<u64, DbError> {
@@ -331,10 +367,14 @@ async fn run(
                     let _ = ack.send(Ok(()));
                 }
                 Some(WriterCmd::Flush(ack)) => {
-                    let _ = ack.send(Err(DbError::Shape("writer is sealed".to_string())));
+                    let _ = ack.send(Err(DbError::Shape(
+                        "no audit database is attached".to_string(),
+                    )));
                 }
                 Some(WriterCmd::Reset(ack)) => {
-                    let _ = ack.send(Err(DbError::Shape("writer is sealed".to_string())));
+                    let _ = ack.send(Err(DbError::Shape(
+                        "no audit database is attached".to_string(),
+                    )));
                 }
                 None => break,
             }
@@ -861,5 +901,62 @@ mod tests {
         writer.shutdown().await;
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// standby 节点：没有库时入队必须立即返回 false（不占满队列、不阻塞请求），
+    /// 并且接管后同一批通道立刻开始正常落库。
+    #[tokio::test]
+    async fn unattached_writer_drops_without_blocking_and_attaches_later() {
+        let path = temp_path("standby");
+        let writer = AuditWriter::start_unattached(WriterConfig {
+            batch_size: 8,
+            flush_interval: Duration::from_millis(5),
+            queue_capacity: 4,
+            ..Default::default()
+        });
+
+        // 队列容量只有 4，写 50 条：没有后台排空的话第 5 条就会卡住
+        // enqueue_timeout（默认 5s）。
+        let started = Instant::now();
+        for id in 0..50 {
+            assert!(
+                !writer.enqueue(item(id)).await,
+                "an unattached writer must refuse records"
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "enqueue blocked for {:?} without a database",
+            started.elapsed()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writer.snapshot().dropped < 50 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snapshot = writer.snapshot();
+        assert_eq!(snapshot.dropped, 50);
+        assert_eq!(snapshot.flushed_rows, 0);
+
+        // 晋升：resume 之后同一通道开始正常写入。
+        let store = AuditStore::open(&path, false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        writer.resume(store.clone()).await.unwrap();
+        assert!(writer.enqueue(item(1)).await);
+        writer.flush().await.unwrap();
+        let count = store
+            .query_one("SELECT COUNT(*) FROM records", Vec::new())
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(count, 1);
+
+        writer.shutdown().await;
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     }
 }

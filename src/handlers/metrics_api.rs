@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::app_error::audit_db_unavailable;
 use crate::state::app_state::AppState;
 
 #[path = "metrics_cache.rs"]
@@ -115,6 +116,9 @@ pub async fn metrics(
     Json(request): Json<MetricsRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     validate_request(&request)?;
+    if !app_state.audit_attached().await {
+        return Err(audit_db_unavailable());
+    }
     let results = execute_queries(&app_state, &request.queries)
         .await
         .map_err(internal)?;

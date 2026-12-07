@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::app_error::audit_db_unavailable;
 use crate::state::app_state::AppState;
 
 use super::aggregation::{col_i64, col_text, merge_error_maps, DbErrorKey};
@@ -68,7 +69,9 @@ async fn build_errors_db(
             ERRORS_MAX_WINDOW_MS / 3_600_000
         ));
     }
-    let shards = collect_shards(app_state, from, to).await;
+    let Some(shards) = collect_shards(app_state, from, to).await else {
+        return Err(audit_db_unavailable());
+    };
     if shards.len() > 1 {
         warnings.push("counts are summed across shards".to_string());
     }

@@ -14,6 +14,10 @@ pub struct HealthResponse {
     status: String,
     /// `ok` while the on-disk config is usable; `degraded` when it is not.
     config: String,
+    /// `attached` while this process owns the audit database, `standby` while
+    /// another instance holds it (requests are served, audit is dropped, a
+    /// background task keeps retrying and takes over automatically).
+    audit: String,
     /// Config generation currently serving requests.
     #[serde(skip_serializing_if = "is_default")]
     config_generation: u64,
@@ -39,11 +43,18 @@ fn is_default(value: &u64) -> bool {
 /// dashboards see the problem.
 pub async fn health_check(State(app_state): State<Arc<AppState>>) -> Response {
     let health = app_state.config_manager.health().await;
+    let audit = if app_state.audit_attached().await {
+        "attached"
+    } else {
+        "standby"
+    }
+    .to_string();
 
     if health.ok {
         return Json(HealthResponse {
             status: "ok".to_string(),
             config: "ok".to_string(),
+            audit: audit.clone(),
             config_generation: health.generation,
             config_failures: health.failures,
             config_error: None,
@@ -63,6 +74,7 @@ pub async fn health_check(State(app_state): State<Arc<AppState>>) -> Response {
         Json(HealthResponse {
             status: "degraded".to_string(),
             config: "unusable".to_string(),
+            audit,
             config_generation: health.generation,
             config_failures: health.failures,
             config_error: Some(message),

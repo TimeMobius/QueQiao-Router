@@ -218,6 +218,37 @@ USING fts (SearchText) WITH (tokenizer = 'ngram');
 
 ---
 
+## 多副本与 standby 模式
+
+审计库是**单写者**资源：Turso 本地引擎在 `open` 数据库文件时对其加跨进程排他锁
+（`fcntl` 写锁），并持有到进程退出。第二个进程打开同一个 `RECD_PATH` 会直接得到
+`Locking error: Failed locking file '...'. File is locked by another process`。
+
+默认行为是**启动失败**（保护单实例部署，误启动第二个进程时立刻暴露）。多副本 VIP
+主备部署显式设置 `AUDIT_DB_STANDBY=1` 后：
+
+- 拿不到锁的节点以 standby 模式启动：HTTP 服务照常（路由请求不依赖审计库），
+  审计记录入队即丢弃并计入 `db_write_dropped`，不会占满队列、不会阻塞请求；
+- 后台每 `AUDIT_DB_RETRY_SEC`（默认 5）秒重试 `init_db()`，持有者退出（优雅停或崩溃）
+  后锁被内核释放，任意一台 standby 的下一次重试成功即完成接管；
+- 接管时依次执行 `writer.resume()`（重算 `next_id`）→ 挂载 `AppState` →
+  `init_rotation_state()` → 后台预热派生汇总，因此跨月轮转不会因为切换而错月；
+- `/health` 的 `audit` 字段为 `attached` / `standby`；记录查询、分析、指标等审计类
+  接口在 standby 上返回 **503**（`audit_db_unavailable`），而不是把空库当成「没有数据」。
+
+注意：
+
+- 文件锁本身就是选主原语，网关不需要知道 VIP 在谁身上；但**流量入口必须只指向
+  active**，否则 standby 上产生的审计会被丢弃。
+- 锁只在同一台机器内可靠：共享存储必须支持可靠的 POSIX 文件锁（NFSv4 `hard` 挂载、
+  iSCSI 块设备）。不要用 `nolock`，也不要把库放在 SMB/CIFS 上。
+- 库是 SQLite/Turso 格式且运行时带 `record.db-wal`，网络文件系统上的 WAL 没有官方保证；
+  条件允许时把审计库放在只挂载到 active 的块设备上更稳妥。
+- 轮转的 `seal` 窗口 **不会** 让 writer 进入 standby：那期间记录继续排队，由随后的
+  `resume` 落盘，不会被丢弃。
+
+---
+
 ## 性能参考
 
 | 场景 | 结果 |

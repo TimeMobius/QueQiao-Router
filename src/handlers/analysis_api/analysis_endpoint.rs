@@ -8,6 +8,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::app_error::audit_db_unavailable;
 use crate::state::app_state::AppState;
 
 use super::aggregation::{
@@ -61,7 +62,9 @@ async fn build_analysis(
         warnings.push(w);
     }
 
-    let shards = collect_shards(app_state, from, to).await;
+    let Some(shards) = collect_shards(app_state, from, to).await else {
+        return Err(audit_db_unavailable());
+    };
     let skipped = app_state.archive_registry.skipped_count().await;
     if let Some(w) = skipped_archive_warning(skipped) {
         warnings.push(w);

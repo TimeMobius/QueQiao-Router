@@ -244,16 +244,19 @@ pub(super) async fn distinct_count_across_shards(
 }
 
 /// 组装分片列表：active 恒在首位，命中候选归档追加在后。
+///
+/// `None` 表示审计库尚未挂载（standby），调用方应返回 503 而不是把空 active
+/// 当成「没有数据」。
 pub(crate) async fn collect_shards(
     app_state: &Arc<AppState>,
     from: i64,
     to: i64,
-) -> Vec<ShardInput> {
+) -> Option<Vec<ShardInput>> {
     let candidates = app_state
         .archive_registry
         .candidates(Some(from), Some(to))
         .await;
-    let active = app_state.active_db().await;
+    let active = app_state.active_db().await?;
     let mut shards = Vec::with_capacity(candidates.len() + 1);
     shards.push(ShardInput {
         id: ACTIVE_SHARD.to_string(),
@@ -279,7 +282,7 @@ pub(crate) async fn collect_shards(
             active_month: None,
         });
     }
-    shards
+    Some(shards)
 }
 
 /// 检测归档目录中未被注册的 `record_YYYYMM*` 文件（遗留/不支持分片）。

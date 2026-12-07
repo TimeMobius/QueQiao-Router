@@ -6,6 +6,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::app_error::audit_db_unavailable;
 use crate::db::archive::ACTIVE_SHARD;
 use crate::db::engine::Row;
 use crate::db::store::AuditStore;
@@ -35,11 +36,13 @@ pub async fn list_records(
         .archive_registry
         .candidates(params.from, params.to)
         .await;
+    let Some(active) = app_state.active_db().await else {
+        return Err(audit_db_unavailable());
+    };
     if candidates.is_empty() {
-        return list_records_active(&app_state, &params).await;
+        return list_records_active(&active, &params).await;
     }
 
-    let active = app_state.active_db().await;
     let archives: Vec<ShardInput> = candidates
         .iter()
         .map(|shard| ShardInput {
@@ -68,13 +71,11 @@ pub async fn list_records(
 
 /// 默认单库列表路径：只查询 active 连接池，行为与历史版本完全一致。
 async fn list_records_active(
-    app_state: &Arc<AppState>,
+    store: &AuditStore,
     params: &ListParams,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let store = app_state.active_db().await;
-
     let (items, next_cursor, total, total_exact) =
-        query_records_active(&store, params).await.map_err(|e| {
+        query_records_active(store, params).await.map_err(|e| {
             tracing::error!("records list query failed: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -157,7 +158,10 @@ pub async fn record_detail(
     // 显式指定分片：active 或某个归档，找不到分片即 404。
     if let Some(shard) = params.shard.as_deref() {
         let (store, shard_label) = if shard == ACTIVE_SHARD {
-            (app_state.active_db().await, ACTIVE_SHARD.to_string())
+            let Some(store) = app_state.active_db().await else {
+                return Err(audit_db_unavailable());
+            };
+            (store, ACTIVE_SHARD.to_string())
         } else if let Some(archive) = app_state.archive_registry.get(shard).await {
             (archive.store.clone(), archive.id.clone())
         } else {
@@ -179,7 +183,9 @@ pub async fn record_detail(
     }
 
     // 未指定分片：先查 active，命中则保持既有行为（不附加 shard 字段）。
-    let active = app_state.active_db().await;
+    let Some(active) = app_state.active_db().await else {
+        return Err(audit_db_unavailable());
+    };
     if let Some(row) = fetch_detail_row(&active, id).await? {
         let mut body = build_detail_body(&row, &active, id).await;
         attach_timeline_hints(&mut body, &active, id).await;
@@ -228,7 +234,9 @@ pub async fn record_detail(
 pub async fn record_facets(
     State(app_state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let store = app_state.active_db().await;
+    let Some(store) = app_state.active_db().await else {
+        return Err(audit_db_unavailable());
+    };
 
     if let Some(facets) = crate::db::aggregate::active_facets(
         &crate::db::resolve_db_path(),
