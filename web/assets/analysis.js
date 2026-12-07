@@ -14,11 +14,13 @@
     function fmtMs(v) { var n = num(v); return n >= 1000 ? (n / 1000).toFixed(2) + 's' : Math.round(n) + 'ms'; }
     function pct(v) { return num(v).toFixed(1) + '%'; }
     function compact(v) {
-        var n = num(v);
-        if (Math.abs(n) >= 1000000000) return (n / 1000000000).toFixed(1).replace(/\.0$/, '') + 'B';
-        if (Math.abs(n) >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
-        if (Math.abs(n) >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
-        return full(n);
+        var n = num(v), abs = Math.abs(n), unit = 0, suffix = '';
+        // 阈值留出四舍五入余量（999950 显示 1M 而非 1000K）
+        if (abs >= 999950000) { unit = 1e9; suffix = 'B'; }
+        else if (abs >= 999950) { unit = 1e6; suffix = 'M'; }
+        else if (abs >= 999.95) { unit = 1e3; suffix = 'K'; }
+        if (!unit) return full(n);
+        return (n / unit).toFixed(1).replace(/\.0$/, '') + suffix;
     }
     function localToMs(value) { var t = value ? new Date(value).getTime() : NaN; return isFinite(t) ? t : null; }
     function msToLocal(ms) {
@@ -76,6 +78,7 @@
         var c = chartColors(theme), trend = state.last && state.last.trend || [], previousTrend = state.previous && state.previous.trend || [], labels = trend.map(function (x) { return x.label || ''; }), sparse = labels.length <= 2, mode = state.trendMode, suffix = '', series, axisFormatter, previousSeries;
         var line = function (name, color, data, area, dashed) { return { name: name, type: 'line', smooth: true, showSymbol: sparse, symbolSize: 6, itemStyle: { color: color }, lineStyle: dashed ? { type: 'dashed', opacity: .75 } : undefined, areaStyle: area ? { color: color, opacity: .08 } : undefined, data: data }; };
         if (mode === 'tokens') {
+            axisFormatter = compact;
             series = [line('请求Token', c.primary, trend.map(function (x) { return num(x.promptTokens); })), line('返回Token', c.success, trend.map(function (x) { return num(x.completionTokens); })), line('总Token', c.danger, trend.map(function (x) { return num(x.totalTokens); }))];
         } else if (mode === 'errorRate') {
             suffix = '%'; axisFormatter = function (v) { return v + '%'; };
@@ -84,6 +87,7 @@
             axisFormatter = function (v) { return fmtMs(v); };
             series = [line('平均时延', c.primary, trend.map(function (x) { return num(x.avgLatencyMs); }), true)];
         } else {
+            axisFormatter = compact;
             series = [line('成功', c.success, trend.map(function (x) { return num(x.success); }), true), line('错误', c.danger, trend.map(function (x) { return num(x.errors); }), true)];
         }
         if (previousTrend.length && compareEnabled()) {

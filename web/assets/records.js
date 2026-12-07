@@ -26,11 +26,13 @@
     var num = function (v) { var n = Number(v); return isFinite(n) ? n : 0; };
     var full = function (v) { return num(v).toLocaleString(); };
     var compact = function (v) {
-        var n = num(v), abs = Math.abs(n);
-        if (abs >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, "") + "B";
-        if (abs >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
-        if (abs >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
-        return full(n);
+        var n = num(v), abs = Math.abs(n), unit = 0, suffix = "";
+        // 阈值留出四舍五入余量（999950 显示 1M 而非 1000K）
+        if (abs >= 999950000) { unit = 1e9; suffix = "B"; }
+        else if (abs >= 999950) { unit = 1e6; suffix = "M"; }
+        else if (abs >= 999.95) { unit = 1e3; suffix = "K"; }
+        if (!unit) return full(n);
+        return (n / unit).toFixed(1).replace(/\.0$/, "") + suffix;
     };
     var fmtMs = function (v) {
         if (v === null || v === undefined) return null;
