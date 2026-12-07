@@ -214,9 +214,11 @@ fn main() {
             }
         }
 
-        let app = routes::create_router(app_state.clone()).layer(axum_middleware::from_fn(
-            middleware::access_log::access_log_middleware,
-        )); // Access Log 最外层
+        let app =
+            routes::create_router(app_state.clone()).layer(axum_middleware::from_fn_with_state(
+                app_state.clone(),
+                middleware::access_log::access_log_middleware,
+            )); // Access Log 最外层
 
         // ============================================================================
         // 可选：Check_API 认证 + Token 追踪插件

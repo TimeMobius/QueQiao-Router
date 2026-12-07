@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use queqiao_router::db::payload::compress;
 use queqiao_router::db::records::Record;
 use queqiao_router::db::store::AuditStore;
-use queqiao_router::db::writer::{AuditItem, AuditWriter, WriterConfig};
+use queqiao_router::db::writer::{AuditItem, AuditPayload, AuditWriter, WriterConfig};
 
 fn parse_args() -> (usize, usize, usize) {
     let mut rows = 20_000;
@@ -77,15 +77,14 @@ fn item(id: i64, payload_bytes: usize) -> AuditItem {
         request_tail: format!("{}{id}", "t".repeat(1024)),
         answer: answer.clone(),
         tool_names: String::new(),
-        headers: "{}".to_string(),
-        request: request.clone(),
-        response: answer,
     };
     AuditItem {
         record,
-        request: compress(request.as_bytes()),
-        response: compress(b"{\"choices\":[]}"),
-        headers: compress(b"{}"),
+        payload: Some(AuditPayload {
+            request: compress(request.as_bytes()),
+            response: compress(b"{\"choices\":[]}"),
+            headers: compress(b"{}"),
+        }),
     }
 }
 

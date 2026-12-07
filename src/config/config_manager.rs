@@ -153,6 +153,7 @@ impl ConfigManager {
             message: e,
         })?;
         Self::log_model_rewrites(&config);
+        Self::log_audit_policy(&config);
         Ok(config)
     }
 
@@ -251,6 +252,32 @@ impl ConfigManager {
                     client.name, from, to
                 );
             }
+        }
+    }
+
+    /// 启动/热重载时打印生效的审计日志策略，避免"以为还在全量记录"的排障误判。
+    fn log_audit_policy(config: &Config) {
+        let policy = config.audit_log;
+        let mode = if !policy.enabled {
+            "off"
+        } else if !policy.content {
+            "metadata-only"
+        } else if !policy.raw_data {
+            "content-without-raw-data"
+        } else {
+            "full"
+        };
+        info!(
+            mode = mode,
+            enabled = policy.enabled,
+            content = policy.content,
+            raw_data = policy.raw_data,
+            "audit log policy applied"
+        );
+        if policy.enabled && !policy.content && policy.raw_data {
+            warn!(
+                "audit_log.raw_data=true is ignored because audit_log.content=false (raw payloads contain content)"
+            );
         }
     }
 

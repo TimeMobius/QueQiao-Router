@@ -4,9 +4,11 @@ use serde_json::Value;
 use std::sync::Arc;
 use tracing::error;
 
+use crate::config::types::AuditLogConfig;
 use crate::db::engine::{DbError, Value as DbValue};
 use crate::db::extract::{body_session_meta, extract_request, extract_response, header_meta};
 use crate::db::store::{opt_int, opt_real, opt_text, AuditStore};
+use crate::db::writer::{AuditItem, AuditPayload};
 use crate::models::requests::{MessageContent, RequestPayload};
 use crate::state::app_state::AppState;
 
@@ -85,23 +87,18 @@ pub struct Record {
     pub request_tail: String,
     pub answer: String,
     pub tool_names: String,
-    pub headers: String,
-    pub request: String,
-    pub response: String,
 }
 
-/// 记录请求到数据库（入有界队列，由单写任务批量提交）
-pub async fn log_request(app_state: &Arc<AppState>, record: Record) -> Result<(), DbError> {
+/// 记录请求到数据库（入有界队列，由单写任务批量提交）。
+///
+/// `payload` 为 `None` 表示本次不保存原文（`audit_log.raw_data=false`）。
+pub async fn log_request(
+    app_state: &Arc<AppState>,
+    record: Record,
+    payload: Option<AuditPayload>,
+) -> Result<(), DbError> {
     crate::db::rotate_if_needed(app_state, record.time_ms).await;
-    let request = crate::db::payload::compress(record.request.as_bytes());
-    let response = crate::db::payload::compress(record.response.as_bytes());
-    let headers = crate::db::payload::compress(record.headers.as_bytes());
-    let item = crate::db::writer::AuditItem {
-        record,
-        request,
-        response,
-        headers,
-    };
+    let item = AuditItem { record, payload };
     if app_state.audit_writer.enqueue(item).await {
         Ok(())
     } else {
@@ -295,16 +292,59 @@ pub async fn load_payload_from(store: &AuditStore, record_id: i64) -> Option<Sto
     })
 }
 
-/// 为非流式请求记录日志
+/// 为非流式请求记录审计日志。
+///
+/// 写入范围由当前（可热重载的）[`AuditLogConfig`] 决定：
+/// - `enabled=false`：直接返回，连记录都不构造；
+/// - `content=false`：不写 `Prompt` / `RequestTail` / `Answer` / `SearchText`；
+/// - `raw_data=false`：不写 `payloads` 表（请求体 / 响应体 / 请求头）。
 pub async fn log_non_streaming_request(
     app_state: &Arc<AppState>,
+    headers: &HeaderMap,
+    request_payload: &RequestPayload,
+    request_body: &Value,
+    response_body: &Value,
+    client_ip: String,
+    meta: LogMeta,
+) {
+    // 配置可热重载，因此每次落库前读取当前策略；总开关关闭时不做任何提取。
+    let policy = app_state.config_manager.get_config_guard().await.audit_log;
+    let Some((record, payload)) = build_record(
+        headers,
+        request_payload,
+        request_body,
+        response_body,
+        client_ip,
+        meta,
+        policy,
+    ) else {
+        return;
+    };
+
+    if let Err(e) = log_request(app_state, record, payload).await {
+        error!("Failed to log request to database: {}", e);
+    }
+}
+
+/// 按审计策略构造一条记录与可选的原文 payload。
+///
+/// 返回 `None` 表示 `audit_log.enabled=false`，调用方不应写库。
+#[allow(clippy::too_many_arguments)]
+fn build_record(
     headers: &HeaderMap,
     payload: &RequestPayload,
     request_body: &Value,
     response_body: &Value,
     client_ip: String,
     meta: LogMeta,
-) {
+    policy: AuditLogConfig,
+) -> Option<(Record, Option<AuditPayload>)> {
+    if !policy.enabled {
+        return None;
+    }
+    let store_content = policy.stores_content();
+    let store_raw_data = policy.stores_raw_data();
+
     let header = header_meta(headers);
     // 请求头里没有会话标识时，回落到请求体：DSH 的 `dsh_session_log.session`
     // （父会话 id **只**在这里）与 OpenAI 兼容端的 `prompt_cache_key`。
@@ -312,21 +352,15 @@ pub async fn log_non_streaming_request(
     let dsh = body_session_meta(request_body);
     let session_id = header.session_id.or(dsh.session_id);
     let parent_session_id = header.parent_session_id.or(dsh.parent_session_id);
-    let req = extract_request(payload);
-    let resp = extract_response(response_body);
-
-    let headers_json = serde_json::to_string(
-        &headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.to_string(),
-                    serde_json::Value::String(v.to_str().unwrap_or("").to_string()),
-                )
-            })
-            .collect::<serde_json::Map<_, _>>(),
-    )
-    .unwrap_or_default();
+    let mut req = extract_request(payload);
+    let mut resp = extract_response(response_body);
+    if !store_content {
+        // 正文摘要一律不落库；原文字段由 `store_raw_data` 单独决定（且已被
+        // `stores_raw_data()` 强制关闭，因为原文同样包含正文）。
+        req.prompt.clear();
+        req.request_tail.clear();
+        resp.answer.clear();
+    }
 
     let usage = response_body.get("usage");
     let prompt_tokens = usage
@@ -358,6 +392,7 @@ pub async fn log_non_streaming_request(
         false
     };
 
+    // 字节数是元数据，即使不保存原文也保留，便于观察请求体积。
     let request_str = serde_json::to_string(request_body).unwrap_or_default();
     let response_str = serde_json::to_string(response_body).unwrap_or_default();
 
@@ -365,7 +400,7 @@ pub async fn log_non_streaming_request(
     let record = Record {
         time: now.format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
         time_ms: now.timestamp_millis(),
-        ip: client_ip.clone(),
+        ip: client_ip,
         method: None,
         endpoint: meta
             .endpoint
@@ -410,14 +445,29 @@ pub async fn log_non_streaming_request(
         request_tail: req.request_tail,
         answer: resp.answer,
         tool_names: resp.tool_names,
-        headers: headers_json,
-        request: request_str,
-        response: response_str,
     };
 
-    if let Err(e) = log_request(app_state, record).await {
-        error!("Failed to log request to database: {}", e);
-    }
+    let payload = store_raw_data.then(|| {
+        let headers_json = serde_json::to_string(
+            &headers
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        serde_json::Value::String(v.to_str().unwrap_or("").to_string()),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>(),
+        )
+        .unwrap_or_default();
+        AuditPayload {
+            request: crate::db::payload::compress(request_str.as_bytes()),
+            response: crate::db::payload::compress(response_str.as_bytes()),
+            headers: crate::db::payload::compress(headers_json.as_bytes()),
+        }
+    });
+
+    Some((record, payload))
 }
 
 #[cfg(test)]
@@ -600,6 +650,112 @@ mod tests {
         let headers = HeaderMap::new();
         let body = serde_json::json!({"model": "m", "messages": []});
         assert_eq!(merged_session_ids(&headers, &body), (None, None));
+    }
+
+    // ---- 审计日志开关 (audit_log) ----
+
+    fn audit_payload() -> RequestPayload {
+        RequestPayload::Chat(
+            serde_json::from_value(serde_json::json!({
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hello audit"}]
+            }))
+            .expect("deserialize chat request"),
+        )
+    }
+
+    fn audit_request_body() -> Value {
+        serde_json::json!({
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "hello audit"}]
+        })
+    }
+
+    fn audit_response_body() -> Value {
+        serde_json::json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "hi from audit"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+        })
+    }
+
+    fn build_audit_record(policy: AuditLogConfig) -> Option<(Record, Option<AuditPayload>)> {
+        build_record(
+            &HeaderMap::new(),
+            &audit_payload(),
+            &audit_request_body(),
+            &audit_response_body(),
+            "127.0.0.1".to_string(),
+            LogMeta {
+                status: Some(200),
+                backend: Some("mock".to_string()),
+                ..Default::default()
+            },
+            policy,
+        )
+    }
+
+    #[test]
+    fn full_policy_records_content_and_raw_payload() {
+        let (record, payload) = build_audit_record(AuditLogConfig::default()).expect("record");
+        assert_eq!(record.prompt, "hello audit");
+        assert_eq!(record.request_tail, "hello audit");
+        assert!(record.answer.contains("hi from audit"));
+        assert_eq!(record.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(record.prompt_tokens, 3);
+        assert_eq!(record.completion_tokens, 4);
+        assert!(record.request_bytes > 0);
+        let payload = payload.expect("raw payload");
+        assert!(payload.request.raw_len > 0);
+        assert!(payload.response.raw_len > 0);
+        assert!(payload.headers.raw_len > 0);
+    }
+
+    #[test]
+    fn content_off_clears_text_but_keeps_metadata() {
+        let policy = AuditLogConfig {
+            content: false,
+            raw_data: true,
+            ..Default::default()
+        };
+        let (record, payload) = build_audit_record(policy).expect("record");
+        assert!(record.prompt.is_empty());
+        assert!(record.request_tail.is_empty());
+        assert!(record.answer.is_empty());
+        // 元数据保留：模型、状态、计数、体积、结束原因
+        assert_eq!(record.model, "gpt-4");
+        assert_eq!(record.status, Some(200));
+        assert_eq!(record.message_count, 1);
+        assert!(record.prompt_bytes > 0);
+        assert!(record.request_bytes > 0);
+        assert_eq!(record.finish_reason.as_deref(), Some("stop"));
+        assert!(
+            payload.is_none(),
+            "content=false must disable raw payloads as well"
+        );
+    }
+
+    #[test]
+    fn raw_data_off_keeps_content_but_drops_payload() {
+        let policy = AuditLogConfig {
+            raw_data: false,
+            ..Default::default()
+        };
+        let (record, payload) = build_audit_record(policy).expect("record");
+        assert_eq!(record.prompt, "hello audit");
+        assert!(record.answer.contains("hi from audit"));
+        assert!(payload.is_none());
+    }
+
+    #[test]
+    fn disabled_policy_skips_record_construction() {
+        let policy = AuditLogConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(build_audit_record(policy).is_none());
     }
 
     #[test]

@@ -276,6 +276,48 @@ impl ToolsProxyConfig {
     }
 }
 
+/// 审计日志（`records` / `payloads` 表）写入策略。
+///
+/// 三级逐层包含：`raw_data` ⊆ `content` ⊆ `enabled`。
+/// 关闭 `content` 时 `raw_data` 自动失效——原始请求/响应体里同样含有正文，
+/// 只关 payload 而保留原文摘要没有意义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditLogConfig {
+    /// 总开关。`false` 时不写任何审计记录（连元数据都不写），
+    /// 错误访问日志也不再附带请求体。
+    pub enabled: bool,
+    /// 是否记录 prompt / answer 等正文摘要
+    /// （`Prompt` / `RequestTail` / `Answer` / `SearchText` 列）。
+    /// `false` 时这些列留空，且 `raw_data` 一并失效。
+    pub content: bool,
+    /// 是否把完整请求体 / 响应体 / 请求头写入 `payloads` 表。
+    /// 仅当 `content` 为 true 时生效；`false` 时保留元数据与正文摘要。
+    pub raw_data: bool,
+}
+
+impl Default for AuditLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            content: true,
+            raw_data: true,
+        }
+    }
+}
+
+impl AuditLogConfig {
+    /// 允许写入正文（prompt / answer 摘要，或访问日志里的请求体）。
+    pub fn stores_content(&self) -> bool {
+        self.enabled && self.content
+    }
+
+    /// 允许写入完整原文（`payloads` 表）。
+    pub fn stores_raw_data(&self) -> bool {
+        self.stores_content() && self.raw_data
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub openai_clients: Vec<ClientConfig>,
@@ -297,6 +339,9 @@ pub struct Config {
     /// is built at startup. Hot reload does NOT rebuild the client; restart to apply.
     #[serde(default)]
     pub connection_pool: ConnectionPoolConfig,
+    /// 审计日志写入策略（默认全量记录；支持热重载）。
+    #[serde(default)]
+    pub audit_log: AuditLogConfig,
     /// Internal generation counter, incremented on each successful hot reload.
     /// Skipped during serialization/deserialization; initialized to 1 by ConfigManager.
     #[serde(skip)]
@@ -383,6 +428,7 @@ mod tests {
             health_check: HealthCheckConfig::default(),
             tools_proxy: ToolsProxyConfig::default(),
             connection_pool: ConnectionPoolConfig::default(),
+            audit_log: AuditLogConfig::default(),
             config_generation: 1,
         }
     }
@@ -612,6 +658,67 @@ openai_clients:
         let unknown = client_with_rewrite("regex", &["deepseek"], &[("alias", "target")]);
         assert!(!unknown.matches_model("deepseek-flash"));
         assert!(unknown.matches_model("alias"));
+    }
+
+    // --- 审计日志开关 (audit_log) ---
+
+    #[test]
+    fn audit_log_defaults_to_full_recording() {
+        let cfg: Config = serde_yaml::from_str("openai_clients: []").expect("parse");
+        assert_eq!(cfg.audit_log, AuditLogConfig::default());
+        assert!(cfg.audit_log.enabled);
+        assert!(cfg.audit_log.content);
+        assert!(cfg.audit_log.raw_data);
+        assert!(cfg.audit_log.stores_content());
+        assert!(cfg.audit_log.stores_raw_data());
+    }
+
+    #[test]
+    fn audit_log_parses_partial_settings() {
+        // 只写一个字段时，其余字段保持默认（serde(default) 作用于结构体级）。
+        let yaml = r#"
+openai_clients: []
+audit_log:
+  raw_data: false
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).expect("parse");
+        assert!(cfg.audit_log.enabled);
+        assert!(cfg.audit_log.content);
+        assert!(!cfg.audit_log.raw_data);
+        assert!(cfg.audit_log.stores_content());
+        assert!(!cfg.audit_log.stores_raw_data());
+    }
+
+    #[test]
+    fn audit_log_content_off_also_disables_raw_data() {
+        let yaml = r#"
+openai_clients: []
+audit_log:
+  content: false
+  raw_data: true
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).expect("parse");
+        assert!(cfg.audit_log.enabled);
+        assert!(!cfg.audit_log.stores_content());
+        assert!(
+            !cfg.audit_log.stores_raw_data(),
+            "raw payloads contain content, so content=false must force raw_data off"
+        );
+    }
+
+    #[test]
+    fn audit_log_enabled_off_disables_everything() {
+        let yaml = r#"
+openai_clients: []
+audit_log:
+  enabled: false
+  content: true
+  raw_data: true
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).expect("parse");
+        assert!(!cfg.audit_log.enabled);
+        assert!(!cfg.audit_log.stores_content());
+        assert!(!cfg.audit_log.stores_raw_data());
     }
 
     fn parse_client_with_priority(priority_line: &str) -> Result<ClientConfig, serde_yaml::Error> {

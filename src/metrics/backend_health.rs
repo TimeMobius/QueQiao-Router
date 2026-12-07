@@ -272,6 +272,7 @@ mod tests {
             health_check: HealthCheckConfig::default(),
             tools_proxy: Default::default(),
             connection_pool: ConnectionPoolConfig::default(),
+            audit_log: Default::default(),
             config_generation: 1,
         }
     }

@@ -45,6 +45,7 @@ QueQiao-Router 的名字源自“鹊桥相会”的传说：如同喜鹊搭桥�
 - **流式审计**: 即使是 SSE 流式响应，也能完整记录 Token 消耗 (`usage`)、推理过程 (`reasoning_content`) 和工具调用 (`tool_calls`)。
 - **Token 统计**: 兼容 OpenAI 标准 `stream_options` 与 Anthropic `input_tokens`/`output_tokens`，自动归一化已支持的上游 Token 统计格式。
 - **请求回放**: 完整的请求体和响应体（包括流式拼接后的结果）异步写入 Turso 审计库，支持按月自动轮转归档。
+- **可配置审计级别**: `audit_log` 可分别关闭原始报文、prompt/answer 正文，或完全停写审计记录（历史数据仍可查询），支持热重载。
 - **统一错误日志**: 无论上游返回何种错误格式，网关层统一标准化错误响应，确保日志与客户端接收到的错误信息完全一致 (422/500)。
 - **Prometheus 监控**: 内置 `/metrics` 端点，提供请求总数、活跃请求数、成功率、延迟直方图等关键指标。
 
@@ -61,7 +62,7 @@ QueQiao-Router 的名字源自“鹊桥相会”的传说：如同喜鹊搭桥�
 
 - **无默认网关认证**: 部署时应自行在前面加一层认证层（如 API Key 验证或反向代理鉴权），否则所有请求将直接放行。CORS 只能控制浏览器跨域访问，不能替代认证。
 - **CORS**: 默认配置 permissive，生产环境建议按需限制。
-- **审计数据**: 完整记录请求体、响应体、客户端 IP 等审计数据，敏感环境中请配置 `LOG_FULL_TOKEN_ON_ERROR=true` 以便追踪问题，同时注意日志访问权限控制。
+- **审计数据**: 默认完整记录请求体、响应体、客户端 IP 等审计数据。敏感环境可用 `audit_log` 关闭原文/正文，或整库停写（见[审计日志开关](#审计日志开关-audit_log)）；并注意日志目录的访问权限控制。
 - **无内置速率限制**: 不提供请求频率限制，必要时借助外部网关或反向代理实现。
 - **API Key 优先级**: 默认（`api_key_priority: "config"`）为 客户端配置中的固定 `api_key` > 请求头 `Authorization: Bearer <token>` > 请求头 `x-api-key`（值本身即 Key，无需前缀）；按后端设置 `api_key_priority: "client"` 可反转为请求头 key 优先、配置 key 兜底。正常日志中 Token 仅显示前 8 字符（缩略）；设置为 `LOG_FULL_TOKEN_ON_ERROR=true` 时，错误日志中记录完整 Token 以便排查。该变量仅建议在受控环境中临时启用。
 
@@ -195,6 +196,12 @@ connection_pool:
 # /v1/tools/fetch 与 /v1/tools/search 的直通代理（可选；缺省直连 DeepSeek）
 tools_proxy:
   base_url: "https://api.deepseek.com"
+
+# 审计日志开关（可选；默认全量记录，支持热重载）
+audit_log:
+  enabled: true       # false: 完全不写审计记录（含 IP/模型/Token 等元数据）
+  content: true       # false: 不写 prompt/answer 等正文摘要，并强制关闭 raw_data
+  raw_data: true      # false: 不写完整请求/响应/请求头（payloads 表）
 ```
 
 ### Tools 直通代理 (tools_proxy)
@@ -220,6 +227,35 @@ tools_proxy:
 ```
 
 配置项支持热重载，修改后无需重启即可生效。
+
+### 审计日志开关 (audit_log)
+
+默认行为与历史版本一致：元数据、prompt/answer 摘要、完整请求/响应原文全部落库。
+`audit_log` 提供三级开关，按敏感程度逐层收敛（`raw_data` ⊆ `content` ⊆ `enabled`）：
+
+| 字段 | 默认 | 设为 `false` 的效果 |
+| :--- | :--- | :--- |
+| `enabled` | `true` | 完全不写审计库：`records` 与 `payloads` 都不产生新行（连 IP / 模型 / Token 等元数据也不记录）；错误访问日志也不再附带请求体 |
+| `content` | `true` | 不写 `Prompt` / `RequestTail` / `Answer` / `SearchText`（详情正文与关键词检索为空），并自动关闭 `raw_data`；错误访问日志不再附带请求体 |
+| `raw_data` | `true` | 不写 `payloads` 表（完整请求体 / 响应体 / 请求头）；元数据与 prompt/answer 摘要照常保留 |
+
+```yaml
+audit_log:
+  enabled: true
+  content: true
+  raw_data: false     # 只关原始报文：看板仍有摘要与统计，详情 hasPayload=false
+```
+
+- 配置项**支持热重载**，修改后无需重启；启动与每次成功重载的日志会打印
+  `audit log policy applied mode=full|content-without-raw-data|metadata-only|off`。
+- `raw_data: true` 与 `content: false` 同时出现属于矛盾组合：网关忽略 `raw_data` 并输出 WARN，
+  因为原文同样包含正文。
+- 关闭只影响**新写入**：历史记录仍可正常查询、检索与归档；关闭 `content` / `raw_data` 时
+  元数据（Token、时延、状态、体积）仍照常写入，`/metrics` 也始终独立上报。
+- `enabled: false` 期间不产生新审计数据（看板不再出现新请求记录），但 `/metrics` 照常；
+  后台的月度轮转检查与 FTS/预聚合维护也照常运行。
+- 与 `RECORD_STORE_RAW_CREDENTIALS` 相互独立：后者只控制 `ApiKey` 列是否落库，
+  不控制请求/响应正文；需要凭据脱敏时请单独设置。
 
 ### 客户端配置项
 

@@ -98,6 +98,9 @@ Request
   超时提交；控制通道单独处理 `Seal` / `Flush` / `Reset` / `Shutdown`。队列满时等待
   `AUDIT_ENQUEUE_TIMEOUT_MS` 后丢弃并计数；SIGTERM / Ctrl-C 会先 flush 再退出。
   详见 [docs/WRITE_BATCHING.md](docs/WRITE_BATCHING.md)。
+- **写入策略**：`audit_log` 支持在写路径分级关闭（原文 / 正文 / 整库）。策略每次落库时读取
+  当前热配置；`AuditItem.payload=None` 时 writer 不生成 `payloads` INSERT，整批都没有原文时
+  连该语句都不执行。
 - **读取**：`ReaderPool` 用信号量限制并发（每个分片默认 8 个 reader，获取超时 5s），
   连接复用；轮转时整体替换 `Arc<AuditStore>`，在途 reader 继续使用旧 store。
 - **检索**：`SearchText` 单列 ngram FTS；正文全文仍保存在表中，详情接口返回全文。

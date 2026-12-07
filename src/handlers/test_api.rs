@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::db::engine::Value as DbValue;
 use crate::db::payload::compress;
 use crate::db::records::Record;
-use crate::db::writer::AuditItem;
+use crate::db::writer::{AuditItem, AuditPayload};
 use crate::state::app_state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -134,18 +134,14 @@ pub async fn insert_record(
         request_tail: payload.prompt,
         answer: payload.answer.clone(),
         tool_names: String::new(),
-        headers: "{}".to_string(),
-        request: request_body,
-        response: response_body,
     };
-    let request = compress(record.request.as_bytes());
-    let response = compress(record.response.as_bytes());
-    let headers = compress(record.headers.as_bytes());
     let item = AuditItem {
         record,
-        request,
-        response,
-        headers,
+        payload: Some(AuditPayload {
+            request: compress(request_body.as_bytes()),
+            response: compress(response_body.as_bytes()),
+            headers: compress(b"{}"),
+        }),
     };
     if !app_state.audit_writer.enqueue(item).await {
         return Err((

@@ -87,6 +87,10 @@ v8 主表（完整 DDL 见 `src/db/turso_schema.rs`）：
 v7 的 `Headers`、`Request`、`Response` 死列不再存在；请求头整体进入压缩 payload，正文映射到
 `Prompt`/`Answer`。
 
+> 写入范围受 `audit_log` 控制：`content=false` 时 `Prompt`/`RequestTail`/`Answer`/`ToolNames`/
+> `SearchText` 为空；`raw_data=false` 时不产生 `payloads` 行；`enabled=false` 时不产生新记录。
+> 元数据、Token、时延与体积统计仍照常写入，便于关闭正文后维持看板统计。
+
 ### `SearchText` 与截断
 
 `SearchText = Prompt 头部 + '\n' + RequestTail 尾部 + '\n' + Answer 头部`，由写入路径生成，
@@ -124,6 +128,7 @@ CREATE TABLE payloads (
 ```
 
 完整请求/响应/请求头以 zstd 压缩；仅在详情接口带 `include=body` 时按需解压。
+`audit_log.raw_data=false` 时该表没有对应行，详情接口返回 `hasPayload=false`。
 
 ---
 

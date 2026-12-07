@@ -28,6 +28,7 @@ metrics、不写访问日志，可安全频繁轮询。
 `q` 按长度分支：**≥2 字符** 走 Turso 单列 ngram FTS + `instr` 残余谓词；**1 字符** 走
 `SearchText LIKE '%x%'`。多词按空白切分后 AND。FTS 索引默认只覆盖每段 512 字节
 （`AUDIT_FTS_*`），完整正文仍保存在 `Prompt/RequestTail/Answer`；长尾词可设 0 关闭截断。
+若 `audit_log.content=false`，这些正文列与 `SearchText` 均为空，关键词检索不会命中。
 
 ### ID 字段与请求头对应关系
 
@@ -117,7 +118,13 @@ curl 'http://127.0.0.1:8000/dashboard/api/records?limit=20&cursor=1789639720742:
 不指定 `shard` 时先查当前库；当前库未命中则跨所有归档按 `id` 查找：唯一命中返回记录，
 命中多个归档（`id` 在不同月份重复）返回 **409**，响应体为
 `["ambiguous_record_id", "<shard>", …]`；均未命中返回 **404**。未知 `id` 返回 **404**；
-`hasPayload=false` 表示该记录无压缩正文。
+`hasPayload=false` 表示该记录无压缩正文（可能是历史记录，也可能是写入时
+`audit_log.raw_data=false`）。
+
+> **审计开关的影响**：`audit_log.raw_data=false` 时新记录恒为 `hasPayload=false`；
+> `audit_log.content=false` 时 `prompt` / `requestTail` / `answer` / `toolNames` 为空，
+> `q` 关键词检索也匹配不到正文；`audit_log.enabled=false` 时不产生任何新记录。
+> 详见 README 的[审计日志开关](../README.md#审计日志开关-audit_log)。
 
 ### 遗留归档的一次性迁移
 

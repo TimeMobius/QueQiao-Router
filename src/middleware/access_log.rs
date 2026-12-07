@@ -1,11 +1,19 @@
-use axum::{body::Body, extract::ConnectInfo, http::Request, middleware::Next, response::Response};
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, State},
+    http::Request,
+    middleware::Next,
+    response::Response,
+};
 use chrono::Local;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{error, info};
 
 use crate::middleware::client_ip::get_client_ip;
 use crate::models::AccessLogMeta;
+use crate::state::app_state::AppState;
 
 fn should_log_full_token_on_error() -> bool {
     // Security default: do NOT log full credentials.
@@ -38,7 +46,11 @@ fn should_skip_access_log(path: &str) -> bool {
 ///
 /// 记录详细的请求和响应信息，格式模仿 Nginx Combined Log Format。
 /// 并在发生错误时记录请求体以便排查。
-pub async fn access_log_middleware(req: Request<Body>, next: Next) -> Response {
+pub async fn access_log_middleware(
+    State(app_state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
     if should_skip_access_log(req.uri().path()) {
         return next.run(req).await;
     }
@@ -98,6 +110,20 @@ pub async fn access_log_middleware(req: Request<Body>, next: Next) -> Response {
         } else {
             ("-", "-".to_string(), None)
         };
+
+    // 审计日志关闭正文时（`audit_log.enabled=false` 或 `content=false`），
+    // 错误访问日志同样不落请求体，避免请求内容从文件日志旁路泄露。
+    let req_body_option = if app_state
+        .config_manager
+        .get_config_guard()
+        .await
+        .audit_log
+        .stores_content()
+    {
+        req_body_option
+    } else {
+        None
+    };
 
     // 5. 构造 Nginx Combined 风格的日志字符串
     // 格式: IP - - [Time] "Method URI Version" Status Bytes "Referer" "UserAgent" Latency "Model" "ApiKey" "Error" "RequestBody"

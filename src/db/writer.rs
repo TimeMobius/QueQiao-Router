@@ -32,11 +32,19 @@ const PAYLOAD_COLS: &str = "record_id, codec, dict_id, request, response, header
 
 const PAYLOAD_ROW: &str = "(?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-pub struct AuditItem {
-    pub record: Record,
+/// 一条审计记录附带的原文（写入 `payloads` 表）。
+///
+/// `audit_log.raw_data=false` 时不保存原文，`AuditItem::payload` 为 `None`，
+/// 写批次里也就不会生成对应的 payload 行。
+pub struct AuditPayload {
     pub request: Compressed,
     pub response: Compressed,
     pub headers: Compressed,
+}
+
+pub struct AuditItem {
+    pub record: Record,
+    pub payload: Option<AuditPayload>,
 }
 
 /// A resolved id lookup should take single-digit milliseconds on any sane
@@ -511,17 +519,8 @@ async fn flush_with_retry(
 ) -> Result<(), DbError> {
     let mut attempt: u32 = 0;
     loop {
-        let (record_sql, record_params_all, payload_sql, payload_params_all) =
-            build_batch(batch, start_id);
-        match execute_batch(
-            store,
-            &record_sql,
-            record_params_all,
-            &payload_sql,
-            payload_params_all,
-        )
-        .await
-        {
+        let (record_sql, record_params_all, payload_batch) = build_batch(batch, start_id);
+        match execute_batch(store, &record_sql, record_params_all, payload_batch).await {
             Ok(()) => return Ok(()),
             Err(error) if error.is_retryable() && attempt < 3 => {
                 attempt += 1;
@@ -533,39 +532,65 @@ async fn flush_with_retry(
     }
 }
 
-fn build_batch(batch: &[AuditItem], start_id: i64) -> (String, Vec<Value>, String, Vec<Value>) {
+/// 一批记录对应的 payloads 插入语句与参数；整批都没有原文时为 `None`。
+struct PayloadBatch {
+    sql: String,
+    values: Vec<Value>,
+}
+
+fn build_batch(batch: &[AuditItem], start_id: i64) -> (String, Vec<Value>, Option<PayloadBatch>) {
     let rows = vec![RECORD_ROW; batch.len()].join(",");
     let record_sql = format!("INSERT INTO records ({RECORD_COLS}) VALUES {rows}");
-    let payload_rows = vec![PAYLOAD_ROW; batch.len()].join(",");
-    let payload_sql = format!("INSERT INTO payloads ({PAYLOAD_COLS}) VALUES {payload_rows}");
+
+    let with_payload: Vec<(i64, &AuditPayload)> = batch
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            item.payload
+                .as_ref()
+                .map(|payload| (start_id + index as i64, payload))
+        })
+        .collect();
 
     let mut record_values = Vec::with_capacity(batch.len() * 45);
-    let mut payload_values = Vec::with_capacity(batch.len() * 9);
     for (index, item) in batch.iter().enumerate() {
-        let id = start_id + index as i64;
-        record_values.extend(record_params(&item.record, id));
-        payload_values.extend(payload_params(
-            id,
-            &item.request,
-            &item.response,
-            &item.headers,
-        ));
+        record_values.extend(record_params(&item.record, start_id + index as i64));
     }
-    (record_sql, record_values, payload_sql, payload_values)
+
+    // `audit_log.raw_data=false` 时整批都没有原文，连 INSERT 都不生成。
+    let payload_batch = if with_payload.is_empty() {
+        None
+    } else {
+        let payload_rows = vec![PAYLOAD_ROW; with_payload.len()].join(",");
+        let sql = format!("INSERT INTO payloads ({PAYLOAD_COLS}) VALUES {payload_rows}");
+        let mut values = Vec::with_capacity(with_payload.len() * 9);
+        for (id, payload) in with_payload {
+            values.extend(payload_params(
+                id,
+                &payload.request,
+                &payload.response,
+                &payload.headers,
+            ));
+        }
+        Some(PayloadBatch { sql, values })
+    };
+
+    (record_sql, record_values, payload_batch)
 }
 
 async fn execute_batch(
     store: &AuditStore,
     record_sql: &str,
     record_values: Vec<Value>,
-    payload_sql: &str,
-    payload_values: Vec<Value>,
+    payload_batch: Option<PayloadBatch>,
 ) -> Result<(), DbError> {
     let conn = store.write().await;
     conn.begin_immediate().await?;
     let result = async {
         conn.execute(record_sql, record_values).await?;
-        conn.execute(payload_sql, payload_values).await?;
+        if let Some(payload) = payload_batch {
+            conn.execute(&payload.sql, payload.values).await?;
+        }
         Ok::<(), DbError>(())
     }
     .await;
@@ -670,13 +695,12 @@ mod tests {
                 request_tail: prompt,
                 answer: answer.clone(),
                 tool_names: String::new(),
-                headers: String::new(),
-                request: format!("{{\"id\":{id}}}"),
-                response: answer,
             },
-            request: compress(b"{\"request\":true}"),
-            response: compress(b"{\"response\":true}"),
-            headers: compress(b"{}"),
+            payload: Some(AuditPayload {
+                request: compress(b"{\"request\":true}"),
+                response: compress(b"{\"response\":true}"),
+                headers: compress(b"{}"),
+            }),
         }
     }
 
@@ -722,6 +746,64 @@ mod tests {
             .unwrap();
         let ids: Vec<i64> = ids.iter().map(|row| row.get_i64(0).unwrap()).collect();
         assert_eq!(ids, (1..=25).collect::<Vec<_>>());
+        writer.shutdown().await;
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn records_without_payload_skip_payload_rows() {
+        let path = temp_path("no-payload");
+        let store = AuditStore::open(&path, false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let writer = AuditWriter::start(
+            store.clone(),
+            WriterConfig {
+                batch_size: 10,
+                flush_interval: Duration::from_millis(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut without = item(2);
+        without.payload = None;
+        assert!(writer.enqueue(item(1)).await);
+        assert!(writer.enqueue(without).await);
+        writer.flush().await.unwrap();
+
+        let count = |table: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .query_one(&format!("SELECT COUNT(*) FROM {table}"), Vec::new())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get_i64(0)
+                    .unwrap()
+            }
+        };
+        assert_eq!(count("records").await, 2);
+        assert_eq!(
+            count("payloads").await,
+            1,
+            "raw_data=false must not write payload rows"
+        );
+
+        let row = store
+            .query_one("SELECT record_id FROM payloads", Vec::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.get_i64(0).unwrap(),
+            1,
+            "payload rows must keep the record id they belong to"
+        );
+
         writer.shutdown().await;
         drop(store);
         let _ = std::fs::remove_file(&path);
