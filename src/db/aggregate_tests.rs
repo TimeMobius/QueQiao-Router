@@ -645,3 +645,67 @@ fn maintenance_limits_fall_back_on_invalid_config() {
     assert_eq!(custom.block_rows, 5_000);
     assert_eq!(custom.time_budget, Duration::from_secs(60));
 }
+
+#[tokio::test]
+async fn incremental_rounds_do_not_duplicate_dimension_rows() {
+    let dir = temp_dir("dedup-dims");
+    let audit_path = dir.join("record.db");
+    let store = open_store(&dir, "record.db").await;
+    let day1 = today_minus(2);
+
+    // 三轮增量：每轮同一批维度值，最终每个 (dim, value) 只能有一行。
+    for _round in 0..3 {
+        for index in 0..5_i64 {
+            insert(
+                &store,
+                day1 + 1_000 + index,
+                "gpt-4",
+                Value::Integer(200),
+                10,
+                Value::Real(100.0),
+                Value::Null,
+            )
+            .await;
+        }
+        ensure_active(&audit_path, "active", &store).await.unwrap();
+    }
+
+    let db = super::open_store(&audit_path).await.unwrap();
+    let conn = db.connect().unwrap();
+    let rows = conn
+        .query(
+            "SELECT COUNT(*), COUNT(DISTINCT dim || '/' || value) FROM day_dim \
+             WHERE shard_id = ? AND day_ms = ?",
+            vec![Value::Text("active".to_string()), Value::Integer(day1)],
+        )
+        .await
+        .unwrap();
+    let total = rows[0].get_i64(0).unwrap();
+    let unique = rows[0].get_i64(1).unwrap();
+    assert_eq!(total, unique, "重复轮次不得产生重复的维度行");
+    assert!(unique > 0);
+
+    let distinct = conn
+        .query(
+            "SELECT COUNT(*), COUNT(DISTINCT dim || '/' || value) FROM day_distinct \
+             WHERE shard_id = ? AND day_ms = ?",
+            vec![Value::Text("active".to_string()), Value::Integer(day1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        distinct[0].get_i64(0).unwrap(),
+        distinct[0].get_i64(1).unwrap(),
+        "去重集合不得出现重复键"
+    );
+
+    // 三轮 × 5 行 = 15 行总量，确认按 key 合并没有丢数据。
+    let agg = conn
+        .query(
+            "SELECT rows_all FROM day_agg WHERE shard_id = ? AND day_ms = ?",
+            vec![Value::Text("active".to_string()), Value::Integer(day1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(agg[0].get_i64(0).unwrap(), 15);
+}

@@ -1121,45 +1121,46 @@ async fn apply_deltas(
                 .await?;
             }
 
-            let mut dims: HashMap<(String, String), Acc> = HashMap::new();
-            for row in conn
-                .query(
-                    "SELECT dim, value, rows_all, counted, success, errors, prompt_tokens, \
-                     completion_tokens, total_tokens, latency_sum, latency_count, latency_max, \
-                     ttft_sum, ttft_count FROM day_dim WHERE shard_id = ? AND day_ms = ?",
-                    vec![Value::Text(shard_id.to_string()), Value::Integer(day)],
-                )
-                .await?
-            {
-                let Some(dim) = row.get_opt_string(0)? else {
-                    continue;
-                };
-                let Some(value) = row.get_opt_string(1)? else {
-                    continue;
-                };
-                if let Some(acc) = acc_from_row(&row, 2) {
-                    dims.insert((dim, value), acc);
-                }
-            }
+            // 只处理本块真正涉及的 (dim, value) 键：分块提交时若按"整天读取
+            // 再整体重写"，每块都要重写该日全部维度行，块数一多就是数倍写放大。
             for ((name, delta_day, value), add) in &delta.dims {
                 if *delta_day != day {
                     continue;
                 }
-                dims.entry(((*name).to_string(), value.clone()))
-                    .or_default()
-                    .add(add);
-            }
-            conn.execute(
-                "DELETE FROM day_dim WHERE shard_id = ? AND day_ms = ?",
-                vec![Value::Text(shard_id.to_string()), Value::Integer(day)],
-            )
-            .await?;
-            for ((dim, value), acc) in &dims {
+                let existing = conn
+                    .query_one(
+                        "SELECT rows_all, counted, success, errors, prompt_tokens, \
+                         completion_tokens, total_tokens, latency_sum, latency_count, \
+                         latency_max, ttft_sum, ttft_count FROM day_dim \
+                         WHERE shard_id = ? AND day_ms = ? AND dim = ? AND value = ?",
+                        vec![
+                            Value::Text(shard_id.to_string()),
+                            Value::Integer(day),
+                            Value::Text((*name).to_string()),
+                            Value::Text(value.clone()),
+                        ],
+                    )
+                    .await?;
+                let mut acc = existing
+                    .as_ref()
+                    .and_then(|row| acc_from_row(row, 0))
+                    .unwrap_or_default();
+                acc.add(add);
+                conn.execute(
+                    "DELETE FROM day_dim WHERE shard_id = ? AND day_ms = ? AND dim = ? AND value = ?",
+                    vec![
+                        Value::Text(shard_id.to_string()),
+                        Value::Integer(day),
+                        Value::Text((*name).to_string()),
+                        Value::Text(value.clone()),
+                    ],
+                )
+                .await?;
                 if acc.rows_all == 0 {
                     continue;
                 }
-                let mut params = acc_params(shard_id, day, acc);
-                params.push(Value::Text(dim.clone()));
+                let mut params = acc_params(shard_id, day, &acc);
+                params.push(Value::Text((*name).to_string()));
                 params.push(Value::Text(value.clone()));
                 conn.execute(
                     "INSERT INTO day_dim (shard_id, day_ms, rows_all, counted, success, errors, \
@@ -1226,39 +1227,33 @@ async fn apply_deltas(
                 .await?;
             }
 
-            let mut distinct: HashSet<(String, String)> = HashSet::new();
-            for row in conn
-                .query(
-                    "SELECT dim, value FROM day_distinct WHERE shard_id = ? AND day_ms = ?",
-                    vec![Value::Text(shard_id.to_string()), Value::Integer(day)],
-                )
-                .await?
-            {
-                let Some(dim) = row.get_opt_string(0)? else {
-                    continue;
-                };
-                let Some(value) = row.get_opt_string(1)? else {
-                    continue;
-                };
-                distinct.insert((dim, value));
-            }
+            // 去重集合只增不减：按 key 判断是否已存在即可，不必读取并重写
+            // 整天的集合（同样是为了避免分块写放大）。
             for (name, delta_day, value) in &delta.distinct {
-                if *delta_day == day {
-                    distinct.insert(((*name).to_string(), value.clone()));
+                if *delta_day != day {
+                    continue;
                 }
-            }
-            conn.execute(
-                "DELETE FROM day_distinct WHERE shard_id = ? AND day_ms = ?",
-                vec![Value::Text(shard_id.to_string()), Value::Integer(day)],
-            )
-            .await?;
-            for (dim, value) in &distinct {
+                let exists = conn
+                    .query_one(
+                        "SELECT 1 FROM day_distinct WHERE shard_id = ? AND day_ms = ? AND dim = ? \
+                         AND value = ?",
+                        vec![
+                            Value::Text(shard_id.to_string()),
+                            Value::Integer(day),
+                            Value::Text((*name).to_string()),
+                            Value::Text(value.clone()),
+                        ],
+                    )
+                    .await?;
+                if exists.is_some() {
+                    continue;
+                }
                 conn.execute(
                     "INSERT INTO day_distinct (shard_id, day_ms, dim, value) VALUES (?,?,?,?)",
                     vec![
                         Value::Text(shard_id.to_string()),
                         Value::Integer(day),
-                        Value::Text(dim.clone()),
+                        Value::Text((*name).to_string()),
                         Value::Text(value.clone()),
                     ],
                 )

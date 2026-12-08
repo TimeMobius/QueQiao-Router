@@ -477,6 +477,47 @@ mod tests {
     }
 
     #[test]
+    fn test_maintenance_defaults_to_four_am() {
+        let cfg: Config = serde_yaml::from_str("openai_clients: []").unwrap();
+        assert_eq!(cfg.maintenance.at, "04:00");
+        assert_eq!(cfg.maintenance.time_budget_secs, 1_800);
+        assert_eq!(cfg.maintenance.block_rows, 20_000);
+        let limits = cfg.maintenance.limits();
+        assert_eq!(limits.block_rows, 20_000);
+    }
+
+    #[test]
+    fn test_maintenance_parses_overrides() {
+        let yaml = r#"
+openai_clients: []
+maintenance:
+  at: "02:30"
+  time_budget_secs: 600
+  block_rows: 5000
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.maintenance.at, "02:30");
+        let limits = cfg.maintenance.limits();
+        assert_eq!(limits.block_rows, 5_000);
+        assert_eq!(limits.time_budget, std::time::Duration::from_secs(600));
+    }
+
+    #[test]
+    fn test_maintenance_clamps_invalid_values() {
+        let yaml = r#"
+openai_clients: []
+maintenance:
+  block_rows: 10
+  time_budget_secs: 0
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        let limits = cfg.maintenance.limits();
+        // 非法值回退默认，避免退化成"逐行提交"或"零预算永远跑不完"。
+        assert_eq!(limits.block_rows, 20_000);
+        assert_eq!(limits.time_budget, std::time::Duration::from_secs(1_800));
+    }
+
+    #[test]
     fn test_tools_proxy_defaults_to_deepseek() {
         let cfg: Config = serde_yaml::from_str("openai_clients: []").unwrap();
         assert_eq!(
