@@ -269,6 +269,7 @@ mod tests {
             load_balancing: Default::default(),
             thinking_format: None::<ThinkingFormat>,
             models_cache: ModelsCacheConfig::default(),
+            maintenance: Default::default(),
             health_check: HealthCheckConfig::default(),
             tools_proxy: Default::default(),
             connection_pool: ConnectionPoolConfig::default(),

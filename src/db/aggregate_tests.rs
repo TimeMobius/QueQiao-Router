@@ -441,3 +441,207 @@ async fn active_facets_match_scan_values() {
     assert_eq!(facets.backends, backends);
     assert_eq!(facets.clients, clients);
 }
+
+#[tokio::test]
+async fn active_rollup_resumes_from_checkpoint_after_budget_pause() {
+    let dir = temp_dir("resume-active");
+    let audit_path = dir.join("record.db");
+    let store = open_store(&dir, "record.db").await;
+    let day1 = today_minus(3);
+    for index in 0..120_i64 {
+        insert(
+            &store,
+            day1 + 1_000 + index,
+            "gpt-4",
+            Value::Integer(200),
+            10,
+            Value::Real(100.0),
+            Value::Null,
+        )
+        .await;
+    }
+
+    // 首轮：预算为 0 → 扫完第一块就停，进度必须已落盘。
+    let limits = MaintenanceLimits {
+        block_rows: 50,
+        time_budget: Duration::ZERO,
+    };
+    ensure_active_with_limits(&audit_path, "active", &store, limits)
+        .await
+        .unwrap();
+
+    let db = super::open_store(&audit_path).await.unwrap();
+    let state = active_state(&db, "active").await.unwrap().unwrap();
+    assert_eq!(state.last_id, 50, "第一块的水位应已提交");
+    let partial = read_active_slice(&audit_path, "active", day1, next_local_day(day1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        partial.days[0].acc.rows_all, 50,
+        "首轮只应累计已提交的块，而不是全表"
+    );
+
+    // 第二轮：默认限额，从断点续跑到完成。
+    ensure_active(&audit_path, "active", &store).await.unwrap();
+    let resumed = read_active_slice(&audit_path, "active", day1, next_local_day(day1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resumed.days[0].acc.rows_all, 120);
+
+    // 参照组：同样数据一次性跑完，结果必须逐值相等。
+    let ref_dir = temp_dir("resume-active-ref");
+    let ref_audit = ref_dir.join("record.db");
+    let ref_store = open_store(&ref_dir, "record.db").await;
+    for index in 0..120_i64 {
+        insert(
+            &ref_store,
+            day1 + 1_000 + index,
+            "gpt-4",
+            Value::Integer(200),
+            10,
+            Value::Real(100.0),
+            Value::Null,
+        )
+        .await;
+    }
+    ensure_active(&ref_audit, "active", &ref_store)
+        .await
+        .unwrap();
+    let reference = read_active_slice(&ref_audit, "active", day1, next_local_day(day1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resumed.days[0].acc.rows_all, reference.days[0].acc.rows_all);
+    assert_eq!(
+        resumed.days[0].acc.prompt_tokens,
+        reference.days[0].acc.prompt_tokens
+    );
+    assert_eq!(
+        resumed.days[0].acc.latency_sum,
+        reference.days[0].acc.latency_sum
+    );
+    assert_eq!(resumed.dims.len(), reference.dims.len());
+    assert_eq!(resumed.distinct, reference.distinct);
+}
+
+#[tokio::test]
+async fn archive_build_resumes_and_matches_single_pass() {
+    let dir = temp_dir("resume-build");
+    let audit_path = dir.join("record.db");
+    let archive_store = open_store(&dir, "archived.db").await;
+    // 归档文件单独放一个空文件：它的指纹只用于判定"源文件是否变过"，
+    // 不能与归档库本体同名（否则会覆盖数据库文件）。
+    let archive_path = dir.join("archived-month.db");
+    let day1 = today_minus(10);
+    for index in 0..60_i64 {
+        insert(
+            &archive_store,
+            day1 + 1_000 + index,
+            "gpt-4",
+            Value::Integer(200),
+            10,
+            Value::Real(100.0),
+            Value::Null,
+        )
+        .await;
+    }
+    // 归档文件指纹只用于判定"源文件是否变过"，空文件即可。
+    std::fs::write(&archive_path, b"").unwrap();
+
+    let db = super::open_store(&audit_path).await.unwrap();
+    let input = BuildInput {
+        audit_path: &audit_path,
+        shard_id: "2026-10",
+        archive_path: &archive_path,
+        store: &archive_store,
+        min_ms: None,
+        max_ms: None,
+    };
+
+    // 首轮：扫 20 行即暂停，`shard_meta` 不能写入（否则部分结果会被当成完整汇总）。
+    let paused = build_with_limits(
+        &db,
+        &input,
+        MaintenanceLimits {
+            block_rows: 20,
+            time_budget: Duration::ZERO,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(paused, BuildOutcome::Paused { rows: 20 }));
+    assert!(
+        !valid(&db, "2026-10", &archive_path, None, None).await,
+        "部分构建不能被当作有效汇总"
+    );
+    let progress = build_progress(&db, "2026-10").await.unwrap().unwrap();
+    assert_eq!(progress.0, 20, "构建游标应已落盘");
+
+    // 续跑：从 20 之后继续到完成。
+    let done = build_with_limits(&db, &input, MaintenanceLimits::default())
+        .await
+        .unwrap();
+    assert!(matches!(done, BuildOutcome::Complete { rows: 60, .. }));
+    assert!(valid(&db, "2026-10", &archive_path, None, None).await);
+    assert_ne!(
+        build_progress(&db, "2026-10").await.unwrap().is_some(),
+        true,
+        "完成后进度行应被清除"
+    );
+
+    // 参照组：一次性构建，聚合值必须相等。
+    let ref_dir = temp_dir("resume-build-ref");
+    let ref_audit = ref_dir.join("record.db");
+    let ref_archive_store = open_store(&ref_dir, "archived.db").await;
+    let ref_archive = ref_dir.join("archived-month.db");
+    for index in 0..60_i64 {
+        insert(
+            &ref_archive_store,
+            day1 + 1_000 + index,
+            "gpt-4",
+            Value::Integer(200),
+            10,
+            Value::Real(100.0),
+            Value::Null,
+        )
+        .await;
+    }
+    std::fs::write(&ref_archive, b"").unwrap();
+    let ref_db = super::open_store(&ref_audit).await.unwrap();
+    let ref_input = BuildInput {
+        audit_path: &ref_audit,
+        shard_id: "2026-10",
+        archive_path: &ref_archive,
+        store: &ref_archive_store,
+        min_ms: None,
+        max_ms: None,
+    };
+    build_with_limits(&ref_db, &ref_input, MaintenanceLimits::default())
+        .await
+        .unwrap();
+
+    for db_handle in [&db, &ref_db] {
+        let conn = db_handle.connect().unwrap();
+        let rows = conn
+            .query(
+                "SELECT rows_all, prompt_tokens FROM day_agg WHERE shard_id = ? AND day_ms = ?",
+                vec![Value::Text("2026-10".to_string()), Value::Integer(day1)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_i64(0).unwrap(), 60);
+        assert_eq!(rows[0].get_i64(1).unwrap(), 600);
+    }
+}
+
+#[test]
+fn maintenance_limits_fall_back_on_invalid_config() {
+    let defaults = MaintenanceLimits::default();
+    let fallback = MaintenanceLimits::new(Some(10), Some(0));
+    assert_eq!(fallback.block_rows, defaults.block_rows);
+    assert_eq!(fallback.time_budget, defaults.time_budget);
+
+    let custom = MaintenanceLimits::new(Some(5_000), Some(60));
+    assert_eq!(custom.block_rows, 5_000);
+    assert_eq!(custom.time_budget, Duration::from_secs(60));
+}

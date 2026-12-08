@@ -21,6 +21,7 @@ pub mod store;
 pub mod turso_schema;
 pub mod writer;
 
+pub use aggregate::MaintenanceLimits;
 pub use rotation::{check_and_rotate, init_rotation_state, rotate_if_needed};
 
 /// Map a legacy sqlx error into the engine error type, preserving busy/conflict
@@ -71,8 +72,21 @@ pub async fn init_db() -> Result<std::sync::Arc<store::AuditStore>, engine::DbEr
 
 /// 启动时预热 active 分片的派生汇总；失败只记录日志。
 pub async fn warm_active_rollup(store: &std::sync::Arc<store::AuditStore>) {
-    if let Err(error) =
-        aggregate::ensure_active(&resolve_db_path(), archive::ACTIVE_SHARD, store).await
+    warm_active_rollup_with_limits(store, MaintenanceLimits::default()).await;
+}
+
+/// 带限额的预热/补齐：分块 + 限时，进度中断后可续跑。
+pub async fn warm_active_rollup_with_limits(
+    store: &std::sync::Arc<store::AuditStore>,
+    limits: MaintenanceLimits,
+) {
+    if let Err(error) = aggregate::ensure_active_with_limits(
+        &resolve_db_path(),
+        archive::ACTIVE_SHARD,
+        store,
+        limits,
+    )
+    .await
     {
         tracing::warn!(%error, "active rollup warmup failed");
     }

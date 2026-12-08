@@ -318,6 +318,45 @@ impl AuditLogConfig {
     }
 }
 
+/// 每日维护任务（分析 rollup / FTS 索引优化）的调度与限额。
+///
+/// 这类任务扫描量大、耗时长，历史上因为"整轮扫描 + 结束时才落盘进度"，
+/// 中途被打断就从头再来，形成跑不完的死循环。现在它们分块执行、每块落盘
+/// 进度、并受单轮时间预算约束：
+/// - `at`：每天几点开始（本地时区），`"off"` 关闭；
+/// - `time_budget_secs`：单轮最多跑多久，到期让出、下个触发点续跑；
+/// - `block_rows`：单块扫描行数，决定单块峰值内存。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaintenanceConfig {
+    /// 每日执行时刻 `"HH:MM"`（本地时区）；`"off"` 关闭。默认 `"04:00"`。
+    ///
+    /// 环境变量 `ANALYSIS_ROLLUP_AT` / `DB_FTS_OPTIMIZE_AT` 优先于本项，
+    /// 便于按任务单独覆盖。
+    pub at: String,
+    /// 单轮时间预算（秒）。默认 1800（30 分钟）。
+    pub time_budget_secs: u64,
+    /// 单块扫描行数。默认 20000。
+    pub block_rows: i64,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            at: "04:00".to_string(),
+            time_budget_secs: 1_800,
+            block_rows: 20_000,
+        }
+    }
+}
+
+impl MaintenanceConfig {
+    /// 构造单轮执行限额；非法值由 [`crate::db::MaintenanceLimits`] 兜底。
+    pub fn limits(&self) -> crate::db::MaintenanceLimits {
+        crate::db::MaintenanceLimits::new(Some(self.block_rows), Some(self.time_budget_secs))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub openai_clients: Vec<ClientConfig>,
@@ -329,6 +368,9 @@ pub struct Config {
     /// Set ttl_seconds to 0 to disable caching.
     #[serde(default)]
     pub models_cache: ModelsCacheConfig,
+    /// 每日维护（分析 rollup / FTS 索引优化）的调度与限额，支持热重载。
+    #[serde(default)]
+    pub maintenance: MaintenanceConfig,
     /// Global backend health and circuit-breaker policy.
     #[serde(default)]
     pub health_check: HealthCheckConfig,
@@ -425,6 +467,7 @@ mod tests {
             load_balancing: LoadBalancingConfig::default(),
             thinking_format: global_format,
             models_cache: ModelsCacheConfig::default(),
+            maintenance: MaintenanceConfig::default(),
             health_check: HealthCheckConfig::default(),
             tools_proxy: ToolsProxyConfig::default(),
             connection_pool: ConnectionPoolConfig::default(),

@@ -144,8 +144,9 @@ fn main() {
         {
             let state = app_state.clone();
             app_state.db_maintenance.submit(Box::pin(async move {
+                let limits = maintenance_limits(&state).await;
                 if let Some(store) = state.active_db().await {
-                    db::warm_active_rollup(&store).await;
+                    db::warm_active_rollup_with_limits(&store, limits).await;
                 }
             }));
         }
@@ -193,18 +194,33 @@ fn main() {
         let optimize_interval = std::env::var("DB_FTS_OPTIMIZE_INTERVAL_SEC")
             .ok()
             .and_then(|v| v.parse::<u64>().ok());
-        let nightly = std::env::var("DB_FTS_OPTIMIZE_AT").unwrap_or_else(|_| "04:00".to_string());
-        let nightly_at = schedule::parse_hhmm(&nightly);
         if optimize_interval.is_none() {
-            if let Some((hour, minute)) = nightly_at {
-                tracing::info!(hour, minute, "FTS optimize scheduled nightly in local time");
+            {
                 let optimize_state = app_state.clone();
                 tokio::spawn(async move {
+                    // 每轮重新解析时刻：配置热重载改成别的时间（或 off）后，
+                    // 下一个周期就按新值调度，无需重启进程。
+                    let mut logged: Option<String> = None;
                     loop {
+                        let spec = maintenance_spec(&optimize_state, "DB_FTS_OPTIMIZE_AT").await;
+                        let Some((hour, minute)) = schedule::parse_hhmm(&spec) else {
+                            if logged.as_deref() != Some(spec.as_str()) {
+                                tracing::info!(value = %spec, "FTS optimize disabled");
+                                logged = Some(spec);
+                            }
+                            // 关闭时定期回看配置，支持热重载重新开启。
+                            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                            continue;
+                        };
+                        if logged.as_deref() != Some(spec.as_str()) {
+                            tracing::info!(hour, minute, at = %spec, "FTS optimize scheduled nightly in local time");
+                            logged = Some(spec);
+                        }
                         let now = chrono::Local::now().timestamp_millis();
                         let Some(next) = schedule::next_daily_after(now, hour, minute) else {
                             tracing::warn!("cannot compute the next FTS optimize slot");
-                            return;
+                            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                            continue;
                         };
                         let wait_ms = u64::try_from(next - now).unwrap_or(0);
                         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
@@ -217,8 +233,6 @@ fn main() {
                         }));
                     }
                 });
-            } else {
-                tracing::info!(value = %nightly, "FTS optimize disabled");
             }
         } else if let Some(seconds) = optimize_interval.filter(|value| *value > 0) {
             let optimize_state = app_state.clone();
@@ -239,21 +253,34 @@ fn main() {
         // 分析预聚合：默认每天本地凌晨（`ANALYSIS_ROLLUP_AT`，`off` 关闭）增量补齐
         // active 分片；与 FTS 优化共用 db_rotation_lock，避免同时读写审计库。
         if db::rollup_enabled() {
-            let rollup_at =
-                std::env::var("ANALYSIS_ROLLUP_AT").unwrap_or_else(|_| "04:00".to_string());
-            if let Some((hour, minute)) = schedule::parse_hhmm(&rollup_at) {
-                tracing::info!(
-                    hour,
-                    minute,
-                    "active rollup build scheduled nightly in local time"
-                );
+            {
                 let rollup_state = app_state.clone();
                 tokio::spawn(async move {
+                    let mut logged: Option<String> = None;
                     loop {
+                        let spec = maintenance_spec(&rollup_state, "ANALYSIS_ROLLUP_AT").await;
+                        let Some((hour, minute)) = schedule::parse_hhmm(&spec) else {
+                            if logged.as_deref() != Some(spec.as_str()) {
+                                tracing::info!(value = %spec, "active rollup build disabled");
+                                logged = Some(spec);
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                            continue;
+                        };
+                        if logged.as_deref() != Some(spec.as_str()) {
+                            tracing::info!(
+                                hour,
+                                minute,
+                                at = %spec,
+                                "active rollup build scheduled nightly in local time"
+                            );
+                            logged = Some(spec);
+                        }
                         let now = chrono::Local::now().timestamp_millis();
                         let Some(next) = schedule::next_daily_after(now, hour, minute) else {
                             tracing::warn!("cannot compute the next active rollup build slot");
-                            return;
+                            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                            continue;
                         };
                         let wait_ms = u64::try_from(next - now).unwrap_or(0);
                         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
@@ -263,15 +290,14 @@ fn main() {
                         let state = rollup_state.clone();
                         rollup_state.db_maintenance.submit(Box::pin(async move {
                             let _lock = state.db_rotation_lock.lock().await;
+                            let limits = maintenance_limits(&state).await;
                             if let Some(store) = state.active_db().await {
-                                db::warm_active_rollup(&store).await;
+                                db::warm_active_rollup_with_limits(&store, limits).await;
                             }
                             tracing::info!("nightly active rollup build finished");
                         }));
                     }
                 });
-            } else {
-                tracing::info!(value = %rollup_at, "nightly active rollup build disabled");
             }
         }
 
@@ -309,6 +335,34 @@ fn main() {
         .unwrap();
         shutdown_state.audit_writer.shutdown().await;
     });
+}
+
+/// 解析每日维护时刻。
+///
+/// 优先级：专属环境变量（兼容既有部署，如 `ANALYSIS_ROLLUP_AT=off`）>
+/// 配置项 `maintenance.at` > 默认 `04:00`。返回 `None` 表示关闭。
+/// 每次调用都重新读配置，因此热重载改时间/关闭都能在下一个周期生效。
+async fn maintenance_spec(state: &Arc<AppState>, env_key: &str) -> String {
+    if let Ok(value) = std::env::var(env_key) {
+        return value;
+    }
+    state
+        .config_manager
+        .get_config_guard()
+        .await
+        .maintenance
+        .at
+        .clone()
+}
+
+/// 当前配置的单轮维护限额（分块行数 + 时间预算）。
+async fn maintenance_limits(state: &Arc<AppState>) -> db::MaintenanceLimits {
+    state
+        .config_manager
+        .get_config_guard()
+        .await
+        .maintenance
+        .limits()
 }
 
 /// 执行一次 FTS `OPTIMIZE INDEX` 并记录耗时。

@@ -136,7 +136,7 @@ docker run -d \
 | `AUDIT_DB_STANDBY` | `false` | 审计库被其他实例持有时是否以 standby 模式启动（多副本 VIP 部署设为 `1`）；默认关闭，单实例下「库被锁」直接失败更安全 |
 | `AUDIT_DB_RETRY_SEC` | `5` | standby 模式下重试打开审计库的间隔（秒，1–300） |
 | `DB_ROTATION_CHECK_INTERVAL_SEC` | `60` | 数据库轮转检查间隔（秒） |
-| `DB_FTS_OPTIMIZE_AT` | `04:00` | FTS `OPTIMIZE INDEX` 每日执行时刻（本地时区，`HH:MM`）；`off` 关闭 |
+| `DB_FTS_OPTIMIZE_AT` | `04:00` | FTS `OPTIMIZE INDEX` 每日执行时刻（本地时区，`HH:MM`）；`off` 关闭。优先级高于 `maintenance.at` |
 | `DB_FTS_OPTIMIZE_INTERVAL_SEC` | 未设置 | 显式设置时改用固定间隔语义（秒）；`0` 关闭。默认不设置，按 `DB_FTS_OPTIMIZE_AT` 每日执行 |
 | `AUDIT_BATCH_SIZE` | `200` | 审计写批次行数 |
 | `AUDIT_QUEUE_CAPACITY` | `10000` | 审计写队列容量 |
@@ -150,7 +150,7 @@ docker run -d \
 | `STREAM_HEADER_TIMEOUT_SEC` | `60` | 流式请求等待上游**响应头**的上限（秒）；`0` 关闭（只剩 1800s 全局超时）。它决定“首 token 前”的硬上限，与 `STREAM_IDLE_TIMEOUT_SEC`（首字节之后）相互独立 |
 | `ARCHIVE_LEGACY_MIGRATION` | 迁移（未设置） | 设为 `skip` 时跳过旧 SQLite 归档的自动升级；v8 归档照常查询 |
 | `ANALYSIS_ROLLUP` | 开启 | 历史分析读取 `audit_aggregates.db` 预聚合；设为 `off` 时全部走原始扫描（用于对照与排查） |
-| `ANALYSIS_ROLLUP_AT` | `04:00` | active 分片预聚合每日增量构建时刻（本地时区，`HH:MM`）；`off` 关闭。与 FTS 优化共用轮转锁串行执行 |
+| `ANALYSIS_ROLLUP_AT` | `04:00` | active 分片预聚合每日增量构建时刻（本地时区，`HH:MM`）；`off` 关闭。优先级高于 `maintenance.at`；与 FTS 优化共用轮转锁串行执行 |
 
 ---
 
@@ -210,6 +210,12 @@ audit_log:
   enabled: true       # false: 完全不写审计记录（含 IP/模型/Token 等元数据）
   content: true       # false: 不写 prompt/answer 等正文摘要，并强制关闭 raw_data
   raw_data: true      # false: 不写完整请求/响应/请求头（payloads 表）
+
+# 每日维护（分析 rollup / FTS 索引优化）调度与限额（可选，支持热重载）
+maintenance:
+  at: "04:00"          # 每日执行时刻（本地时区, HH:MM）；off 关闭
+  time_budget_secs: 1800  # 单轮时间预算：到期提交当前块，下个触发点从断点续跑
+  block_rows: 20000    # 单块扫描行数：决定单块峰值内存
 ```
 
 ### Tools 直通代理 (tools_proxy)
