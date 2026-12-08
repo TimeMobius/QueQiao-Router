@@ -1,5 +1,6 @@
 use crate::client::client_manager::ClientManager;
 use crate::config::config_manager::ConfigManager;
+use crate::db::maintenance;
 use crate::db::store::AuditStore;
 use crate::db::writer::AuditWriter;
 use crate::services::dispatcher::DispatcherService;
@@ -20,6 +21,10 @@ pub struct AppState {
     pub db: RwLock<Option<Arc<AuditStore>>>,
     pub audit_writer: Arc<AuditWriter>,
     pub db_rotation_lock: Mutex<()>,
+    /// Dedicated thread for heavy, schedulable DB maintenance (nightly rollup,
+    /// FTS `OPTIMIZE INDEX`). Keeps blocking filesystem I/O off the tokio
+    /// workers that serve requests. See [`crate::db::maintenance`].
+    pub db_maintenance: maintenance::Worker,
     pub models_cache: ModelsCache,
     pub archive_registry: Arc<crate::db::archive::ArchiveRegistry>,
     pub active_yyyymm: AtomicI32,
@@ -46,6 +51,7 @@ impl AppState {
             db: RwLock::new(db),
             audit_writer,
             db_rotation_lock: Mutex::new(()),
+            db_maintenance: maintenance::spawn_worker(),
             models_cache: ModelsCache::new(),
             archive_registry,
             active_yyyymm: AtomicI32::new(current),

@@ -140,13 +140,14 @@ fn main() {
         }
 
         // 启动时后台预热 active 分片的派生汇总；未完成前查询自动回退到扫描路径。
+        // 重 IO 交给 db-maintenance 专用线程，避免卡住请求所在的 worker。
         {
             let state = app_state.clone();
-            tokio::spawn(async move {
+            app_state.db_maintenance.submit(Box::pin(async move {
                 if let Some(store) = state.active_db().await {
                     db::warm_active_rollup(&store).await;
                 }
-            });
+            }));
         }
 
         // ============================================================================
@@ -207,8 +208,13 @@ fn main() {
                         };
                         let wait_ms = u64::try_from(next - now).unwrap_or(0);
                         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                        let _lock = optimize_state.db_rotation_lock.lock().await;
-                        optimize_fts_once(&optimize_state).await;
+                        // OPTIMIZE INDEX 是重 IO：提交给 db-maintenance 专用线程，
+                        // 锁的获取与释放也一并在该线程上完成。
+                        let state = optimize_state.clone();
+                        optimize_state.db_maintenance.submit(Box::pin(async move {
+                            let _lock = state.db_rotation_lock.lock().await;
+                            optimize_fts_once(&state).await;
+                        }));
                     }
                 });
             } else {
@@ -221,8 +227,11 @@ fn main() {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
-                    let _lock = optimize_state.db_rotation_lock.lock().await;
-                    optimize_fts_once(&optimize_state).await;
+                    let state = optimize_state.clone();
+                    optimize_state.db_maintenance.submit(Box::pin(async move {
+                        let _lock = state.db_rotation_lock.lock().await;
+                        optimize_fts_once(&state).await;
+                    }));
                 }
             });
         }
@@ -248,11 +257,17 @@ fn main() {
                         };
                         let wait_ms = u64::try_from(next - now).unwrap_or(0);
                         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                        let _lock = rollup_state.db_rotation_lock.lock().await;
-                        if let Some(store) = rollup_state.active_db().await {
-                            db::warm_active_rollup(&store).await;
-                        }
-                        tracing::info!("nightly active rollup build finished");
+                        // rollup 扫描与汇总写是重 IO：提交给 db-maintenance 专用
+                        // 线程，避免拖垮请求所在的 worker；与 FTS 优化共用
+                        // db_rotation_lock，锁在该线程上获取与释放。
+                        let state = rollup_state.clone();
+                        rollup_state.db_maintenance.submit(Box::pin(async move {
+                            let _lock = state.db_rotation_lock.lock().await;
+                            if let Some(store) = state.active_db().await {
+                                db::warm_active_rollup(&store).await;
+                            }
+                            tracing::info!("nightly active rollup build finished");
+                        }));
                     }
                 });
             } else {

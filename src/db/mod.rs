@@ -7,6 +7,7 @@ pub mod archive;
 pub mod engine;
 pub mod extract;
 pub mod legacy;
+pub mod maintenance;
 pub mod migrate;
 pub(crate) mod migrate_verify;
 pub mod payload;
