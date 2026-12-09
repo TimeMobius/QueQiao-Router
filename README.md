@@ -151,6 +151,7 @@ docker run -d \
 | `ARCHIVE_LEGACY_MIGRATION` | 迁移（未设置） | 设为 `skip` 时跳过旧 SQLite 归档的自动升级；v8 归档照常查询 |
 | `ANALYSIS_ROLLUP` | 开启 | 历史分析读取 `audit_aggregates.db` 预聚合；设为 `off` 时全部走原始扫描（用于对照与排查） |
 | `ANALYSIS_ROLLUP_AT` | `04:00` | active 分片预聚合每日增量构建时刻（本地时区，`HH:MM`）；`off` 关闭。优先级高于 `maintenance.at`；与 FTS 优化共用轮转锁串行执行 |
+| `SHUTDOWN_DEADLINE_SECS` | `8` | 优雅关闭总时限（秒）：SIGTERM/SIGINT 到达后开始计时，到期无论优雅关闭进行到哪一步都强制退出（exit 1）。axum 要等在途流式响应、writer 关闭可能卡在慢 I/O，没有兜底时直接对进程发信号会停不掉。`0` 关闭看门狗（回到只靠优雅关闭的旧行为）；非法值回退默认。默认 8s 小于 Docker 默认 `stop-timeout`（10s），应用先于 SIGKILL 自行退出 |
 
 ---
 

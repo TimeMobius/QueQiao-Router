@@ -35,24 +35,70 @@ fn audit_standby_enabled() -> bool {
     })
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
+/// 优雅关闭的默认总时限（秒）。停止信号到达后开始计时，到期无论
+/// 优雅关闭进行到哪一步，直接强制退出进程。
+///
+/// 取 8s 是为了小于 Docker 默认的 10s `stop-timeout`：应用先于 docker
+/// 的 SIGKILL 兜底自行退出，日志里能看到明确的强制退出记录。
+const DEFAULT_SHUTDOWN_DEADLINE_SECS: u64 = 8;
+
+/// 解析 `SHUTDOWN_DEADLINE_SECS` 的取值：`0` 关闭看门狗，非法值回退默认。
+fn parse_shutdown_deadline(raw: &str) -> Option<u64> {
+    match raw.trim().parse::<u64>() {
+        Ok(0) => None,
+        Ok(value) => Some(value),
+        Err(_) => Some(DEFAULT_SHUTDOWN_DEADLINE_SECS),
+    }
+}
+
+/// 关闭看门狗时限。`None` 表示禁用（`SHUTDOWN_DEADLINE_SECS=0`）。
+fn shutdown_deadline_secs() -> Option<u64> {
+    match std::env::var("SHUTDOWN_DEADLINE_SECS") {
+        Ok(raw) => {
+            let parsed = parse_shutdown_deadline(&raw);
+            if parsed.is_none() && raw.trim() != "0" {
+                tracing::warn!(value = %raw, "SHUTDOWN_DEADLINE_SECS is not a valid number; using default");
+            }
+            parsed
+        }
+        Err(_) => Some(DEFAULT_SHUTDOWN_DEADLINE_SECS),
+    }
+}
+
+/// 等待进程停止信号（SIGTERM / SIGINT）。
+///
+/// 用显式 `signal()` 注册：每次调用创建独立监听器，因此可以在 axum
+/// 优雅关闭与关闭超时看门狗两处同时等待同一信号，互不抢占。
+/// （旧实现注册失败时分支会立即完成，等于"信号一注册失败就触发关闭"，
+/// 这里改为永不触发，进程继续服务，由 docker 的 SIGKILL 兜底。）
+#[cfg(unix)]
+async fn wait_for_stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = match signal(SignalKind::terminate()) {
+        Ok(signal) => signal,
+        Err(error) => {
+            tracing::error!(%error, "cannot register SIGTERM listener; stop signal disabled");
+            std::future::pending::<()>().await;
+            return;
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let mut interrupt = match signal(SignalKind::interrupt()) {
+        Ok(signal) => signal,
+        Err(error) => {
+            tracing::error!(%error, "cannot register SIGINT listener; stop signal disabled");
+            std::future::pending::<()>().await;
+            return;
+        }
+    };
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
     }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_stop_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn main() {
@@ -326,11 +372,30 @@ fn main() {
         println!("listening on {}", addr);
         tracing::info!("listening on {}", addr);
         let shutdown_state = app_state.clone();
+        // 关闭看门狗：停止信号到达后开始计时，到期强制退出。
+        // axum 优雅关闭要等所有在途连接结束（LLM 流式响应可能长达数分钟），
+        // audit writer 的关闭也可能卡在缓慢 I/O 上；没有兜底时，直接对进程
+        // 发信号（不经 `docker stop` 的 SIGKILL 升级）会永远停不掉。
+        if let Some(deadline_secs) = shutdown_deadline_secs() {
+            tokio::spawn(async move {
+                wait_for_stop_signal().await;
+                tracing::warn!(
+                    deadline_secs,
+                    "stop signal received; will force exit if graceful shutdown exceeds deadline"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(deadline_secs)).await;
+                tracing::error!(
+                    deadline_secs,
+                    "graceful shutdown exceeded deadline; forcing exit"
+                );
+                std::process::exit(1);
+            });
+        }
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(wait_for_stop_signal())
         .await
         .unwrap();
         shutdown_state.audit_writer.shutdown().await;
@@ -377,5 +442,43 @@ async fn optimize_fts_once(state: &Arc<AppState>) {
             "FTS index optimized"
         ),
         Err(error) => tracing::warn!(%error, "FTS index optimization failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_shutdown_deadline, DEFAULT_SHUTDOWN_DEADLINE_SECS};
+
+    #[test]
+    fn shutdown_deadline_parses_valid_values() {
+        assert_eq!(parse_shutdown_deadline("8"), Some(8));
+        assert_eq!(parse_shutdown_deadline(" 30 "), Some(30));
+        assert_eq!(parse_shutdown_deadline("1"), Some(1));
+    }
+
+    #[test]
+    fn shutdown_deadline_zero_disables_watchdog() {
+        assert_eq!(parse_shutdown_deadline("0"), None);
+        assert_eq!(parse_shutdown_deadline(" 0 "), None);
+    }
+
+    #[test]
+    fn shutdown_deadline_falls_back_on_invalid_input() {
+        assert_eq!(
+            parse_shutdown_deadline("abc"),
+            Some(DEFAULT_SHUTDOWN_DEADLINE_SECS)
+        );
+        assert_eq!(
+            parse_shutdown_deadline("-1"),
+            Some(DEFAULT_SHUTDOWN_DEADLINE_SECS)
+        );
+        assert_eq!(
+            parse_shutdown_deadline(""),
+            Some(DEFAULT_SHUTDOWN_DEADLINE_SECS)
+        );
+        assert_eq!(
+            DEFAULT_SHUTDOWN_DEADLINE_SECS, 8,
+            "默认时限须小于 Docker 默认 stop-timeout(10s)，保证应用先于 SIGKILL 自行退出"
+        );
     }
 }
