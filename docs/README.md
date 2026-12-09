@@ -12,7 +12,6 @@
 | [API_ANALYSIS.md](./API_ANALYSIS.md) | 日志聚合分析接口（`/dashboard/api/analysis*`） |
 | [DATABASE_SCHEMA.md](./DATABASE_SCHEMA.md) | Turso v8 审计库：表结构、单列 ngram FTS、月度轮转与归档分片 |
 | [WRITE_BATCHING.md](./WRITE_BATCHING.md) | 审计写入批量化、吞吐数据、FTS 截断与维护参数 |
-| [HIGH_AVAILABILITY.md](./HIGH_AVAILABILITY.md) | Kubernetes 多副本高可用：就绪门控、VIP、共享存储、升级与排障 |
 
 ## 约定
 

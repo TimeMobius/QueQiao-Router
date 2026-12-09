@@ -122,10 +122,7 @@ docker run -d \
 > 同一时刻只有一个进程能写。多台机器共享同一个 `RECD_PATH` 时，只有一台应该落审计，其余节点设置
 > `AUDIT_DB_STANDBY=1`：它们照常启动并对外服务（路由请求不依赖审计库），只是把审计记录丢弃并计入
 > `dropped`，同时后台每 `AUDIT_DB_RETRY_SEC` 秒重试一次，等持有者退出后自动接管（文件锁本身就是选主，
-> 不需要把 VIP 状态告诉网关）。`/health` 的 `audit` 字段会显示 `attached` / `standby`，
-> `/ready` 只在持有审计库时返回 200——Kubernetes 部署把它当就绪探针，Service 就只会把流量
-> 发给当前写者。完整方案（YAML、探针、存储要求、升级与排障）见
-> [《高可用部署（Kubernetes）》](docs/HIGH_AVAILABILITY.md)。
+> 不需要把 VIP 状态告诉网关）。`/health` 的 `audit` 字段会显示 `attached` / `standby`。
 
 ---
 
