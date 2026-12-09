@@ -76,47 +76,63 @@ fn log_type_label(path: &str) -> Option<&'static str> {
     }
 }
 
+/// 拆分筛选字段为多值列表：`None` / 空串 → 空向量。
+/// 写成自由函数而非闭包：返回值的借用生命周期需要跟随入参，fn item 的
+/// 生命周期省略规则支持这种关联，闭包签名不支持。
+fn multi_values(opt: &Option<String>) -> Vec<&str> {
+    opt.as_deref()
+        .map(records_api::split_multi)
+        .unwrap_or_default()
+}
+
 /// 日志条目版通用筛选，语义与 `records_api::build_filters` 的 DB 侧保持一致：
 /// model/ip 大小写不敏感前缀、apikey/status/backend 精确、client 对 UA 大小写不敏感子串
 /// （ClientName 是 UA 解析片段，包含于 UA）、type 经路径映射后精确、errors=1 要求 Status>=400。
+/// 各筛选字段支持逗号分隔多值，多值之间为 OR。
 fn log_entry_matches(e: &error_log_api::LogEntry, p: &records_api::ListParams) -> bool {
-    let ci_prefix = |field: &Option<String>, v: &str| match field {
-        Some(s) => s.to_lowercase().starts_with(&v.to_lowercase()),
-        None => false,
+    let ci_prefix_any = |field: &Option<String>, vals: &[&str]| {
+        vals.iter().any(|v| {
+            field
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().starts_with(&v.to_lowercase()))
+        })
     };
-    if let Some(v) = p.model.as_deref().filter(|s| !s.is_empty()) {
-        if !ci_prefix(&e.model, v) {
+    let model = multi_values(&p.model);
+    if !model.is_empty() && !ci_prefix_any(&e.model, &model) {
+        return false;
+    }
+    let ip = multi_values(&p.ip);
+    if !ip.is_empty() && !ci_prefix_any(&e.ip, &ip) {
+        return false;
+    }
+    let apikey = multi_values(&p.apikey);
+    if !apikey.is_empty() && !apikey.iter().any(|v| e.api_key.as_deref() == Some(*v)) {
+        return false;
+    }
+    if let Some(raw) = p.status.as_deref().filter(|s| !s.is_empty()) {
+        let codes: Vec<i64> = records_api::split_multi(raw)
+            .into_iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if !codes.is_empty() && !codes.iter().any(|c| e.status == Some(*c)) {
             return false;
         }
     }
-    if let Some(v) = p.ip.as_deref().filter(|s| !s.is_empty()) {
-        if !ci_prefix(&e.ip, v) {
+    let backend = multi_values(&p.backend);
+    if !backend.is_empty() && !backend.iter().any(|v| e.backend.as_deref() == Some(*v)) {
+        return false;
+    }
+    let client = multi_values(&p.client);
+    if !client.is_empty() {
+        let hay = e.user_agent.as_deref().unwrap_or("").to_lowercase();
+        if !client.iter().any(|v| hay.contains(&v.to_lowercase())) {
             return false;
         }
     }
-    if let Some(v) = p.apikey.as_deref().filter(|s| !s.is_empty()) {
-        if e.api_key.as_deref() != Some(v) {
-            return false;
-        }
-    }
-    if let Some(v) = p.status {
-        if e.status != Some(v) {
-            return false;
-        }
-    }
-    if let Some(v) = p.backend.as_deref().filter(|s| !s.is_empty()) {
-        if e.backend.as_deref() != Some(v) {
-            return false;
-        }
-    }
-    if let Some(v) = p.client.as_deref().filter(|s| !s.is_empty()) {
-        let hay = e.user_agent.as_deref().unwrap_or("");
-        if !hay.to_lowercase().contains(&v.to_lowercase()) {
-            return false;
-        }
-    }
-    if let Some(v) = p.type_.as_deref().filter(|s| !s.is_empty()) {
-        if !matches!(e.path.as_deref(), Some(path) if log_type_label(path) == Some(v)) {
+    let type_ = multi_values(&p.type_);
+    if !type_.is_empty() {
+        let label = e.path.as_deref().and_then(log_type_label);
+        if !label.is_some_and(|l| type_.contains(&l)) {
             return false;
         }
     }
@@ -363,7 +379,7 @@ mod tests {
                     "model" => p.model = Some(v),
                     "ip" => p.ip = Some(v),
                     "apikey" => p.apikey = Some(v),
-                    "status" => p.status = v.parse().ok(),
+                    "status" => p.status = Some(v),
                     "backend" => p.backend = Some(v),
                     "client" => p.client = Some(v),
                     "type" => p.type_ = Some(v),
@@ -500,7 +516,7 @@ mod tests {
 
         // status 精确筛选
         let p = records_api::ListParams {
-            status: Some(503),
+            status: Some("503".to_string()),
             ..Default::default()
         };
         let scan = scan_error_logs(&dir, None, None, 100, "day", &p);

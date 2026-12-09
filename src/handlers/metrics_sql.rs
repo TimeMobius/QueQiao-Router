@@ -51,7 +51,7 @@ pub(super) fn build_filters_for(
         to: (!full_shard).then_some(to),
         type_: filters.type_.clone(),
         model: filters.model.clone(),
-        status: filters.status,
+        status: filters.status.map(|v| v.to_string()),
         backend: filters.backend.clone(),
         ip: filters.ip.clone(),
         client: filters.client.clone(),

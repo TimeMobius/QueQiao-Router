@@ -78,7 +78,7 @@ pub(super) fn to_list_params(p: &AnalysisParams, from: i64, to: i64) -> records_
         to: Some(to),
         type_: p.type_.clone(),
         model: p.model.clone(),
-        status: p.status,
+        status: p.status.map(|v| v.to_string()),
         backend: p.backend.clone(),
         ip: p.ip.clone(),
         client: p.client.clone(),

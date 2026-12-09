@@ -17,7 +17,9 @@ pub struct ListParams {
     #[serde(rename = "type")]
     pub type_: Option<String>,
     pub model: Option<String>,
-    pub status: Option<i64>,
+    /// HTTP 状态码。支持逗号分隔多值（如 `200,429`），每段解析为 i64；
+    /// HTTP 入口对非法段先行校验返回 400，这里的解析对非法段宽容跳过。
+    pub status: Option<String>,
     pub backend: Option<String>,
     pub ip: Option<String>,
     pub client: Option<String>,
@@ -235,13 +237,139 @@ fn prefix_upper(value: &str) -> String {
     out
 }
 
-fn push_opt_text(sql: &mut String, binds: &mut Vec<Value>, column: &str, value: Option<&String>) {
-    if let Some(v) = value {
-        if !v.is_empty() {
-            sql.push_str(&format!(" AND {column} LIKE ? ESCAPE '\\'"));
-            binds.push(Value::Text(like_contains(v)));
-        }
+/// 多值分隔符：逗号。同时容忍成对的外层方括号（如 `[a,b]`），
+/// 方便调用方按「列表」的直觉书写；方括号是单字节 ASCII，剥离安全。
+const MULTI_SEP: char = ',';
+
+/// 单字段多值上限：超出部分静默截断（与 `limit` 的 clamp 风格一致），
+/// 防止占位符数量与 OR 项数无界增长。
+pub(crate) const MAX_MULTI_VALUES: usize = 50;
+
+/// 拆分逗号分隔的多值参数：剥离可选的成对外层方括号、逐段 trim、
+/// 跳过空段、超过 [`MAX_MULTI_VALUES`] 截断。
+///
+/// 值为空 / 全空白 / 全空段时返回空向量，调用方按「未提供」处理。
+/// 单值（无逗号、无方括号）返回单元素向量，生成的 SQL 与多值改造前完全一致。
+pub(crate) fn split_multi(value: &str) -> Vec<&str> {
+    let mut v = value.trim();
+    if v.len() >= 2 && v.starts_with('[') && v.ends_with(']') {
+        v = v[1..v.len() - 1].trim();
     }
+    v.split(MULTI_SEP)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(MAX_MULTI_VALUES)
+        .collect()
+}
+
+/// 精确匹配（等值）：单值保持 `= ?` 形态；多值生成 `IN (?, …)`。
+fn push_exact(sql: &mut String, binds: &mut Vec<Value>, column: &str, value: Option<&String>) {
+    let Some(values) = value.map(|v| split_multi(v)).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if values.len() == 1 {
+        sql.push_str(&format!(" AND {column} = ?"));
+        binds.push(Value::Text(values[0].to_string()));
+        return;
+    }
+    sql.push_str(&format!(" AND {column} IN ("));
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('?');
+        binds.push(Value::Text(v.to_string()));
+    }
+    sql.push(')');
+}
+
+/// 大小写不敏感前缀匹配（半开范围谓词）：单值保持既有形态；
+/// 多值生成多个范围谓词的 OR，整体加括号避免泄漏到相邻 AND。
+fn push_prefix_nocase(
+    sql: &mut String,
+    binds: &mut Vec<Value>,
+    column: &str,
+    value: Option<&String>,
+) {
+    let Some(values) = value.map(|v| split_multi(v)).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let push_one = |sql: &mut String, binds: &mut Vec<Value>, v: &str| {
+        sql.push_str(&format!(
+            "{column} COLLATE NOCASE >= ? AND {column} COLLATE NOCASE < ?"
+        ));
+        binds.push(Value::Text(v.to_string()));
+        binds.push(Value::Text(prefix_upper(v)));
+    };
+    if values.len() == 1 {
+        sql.push_str(" AND ");
+        push_one(sql, binds, values[0]);
+        return;
+    }
+    sql.push_str(" AND (");
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(" OR ");
+        }
+        push_one(sql, binds, v);
+    }
+    sql.push(')');
+}
+
+/// 子串匹配（LIKE）：单值保持既有形态；多值生成多个 LIKE 的 OR，整体加括号。
+fn push_substring(sql: &mut String, binds: &mut Vec<Value>, column: &str, value: Option<&String>) {
+    let Some(values) = value.map(|v| split_multi(v)).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if values.len() == 1 {
+        sql.push_str(&format!(" AND {column} LIKE ? ESCAPE '\\'"));
+        binds.push(Value::Text(like_contains(values[0])));
+        return;
+    }
+    sql.push_str(" AND (");
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(" OR ");
+        }
+        sql.push_str(&format!("{column} LIKE ? ESCAPE '\\'"));
+        binds.push(Value::Text(like_contains(v)));
+    }
+    sql.push(')');
+}
+
+/// client 子串匹配：同时命中 ClientName 或 UserAgent；多值按组 OR。
+fn push_client(sql: &mut String, binds: &mut Vec<Value>, value: Option<&String>) {
+    let Some(values) = value.map(|v| split_multi(v)).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let push_one = |sql: &mut String, binds: &mut Vec<Value>, v: &str| {
+        let pat = like_contains(v);
+        sql.push_str("(ClientName LIKE ? ESCAPE '\\' OR UserAgent LIKE ? ESCAPE '\\')");
+        binds.push(Value::Text(pat.clone()));
+        binds.push(Value::Text(pat));
+    };
+    if values.len() == 1 {
+        sql.push_str(" AND ");
+        push_one(sql, binds, values[0]);
+        return;
+    }
+    sql.push_str(" AND (");
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(" OR ");
+        }
+        push_one(sql, binds, v);
+    }
+    sql.push(')');
+}
+
+/// 解析 status 的多值列表：逐段 parse 为 i64，非法段跳过。
+/// HTTP 入口已对非法段先行返回 400；内部调用方（analysis/metrics）恒为合法值。
+fn status_values(raw: &str) -> Vec<i64> {
+    split_multi(raw)
+        .into_iter()
+        .filter_map(|s| s.parse::<i64>().ok())
+        .collect()
 }
 
 pub(crate) fn build_filters(p: &ListParams) -> (String, Vec<Value>) {
@@ -256,45 +384,52 @@ pub(crate) fn build_filters(p: &ListParams) -> (String, Vec<Value>) {
         sql.push_str(" AND TimeMs <= ?");
         binds.push(Value::Integer(v));
     }
-    if let Some(v) = p.type_.as_ref().filter(|v| !v.is_empty()) {
-        sql.push_str(" AND Type = ?");
-        binds.push(Value::Text(v.clone()));
+    if let Some(v) = p.type_.as_ref() {
+        push_exact(&mut sql, &mut binds, "Type", Some(v));
     }
-    if let Some(v) = p.model.as_ref().filter(|v| !v.is_empty()) {
-        sql.push_str(" AND Model COLLATE NOCASE >= ? AND Model COLLATE NOCASE < ?");
-        binds.push(Value::Text(v.clone()));
-        binds.push(Value::Text(prefix_upper(v)));
+    if let Some(v) = p.model.as_ref() {
+        push_prefix_nocase(&mut sql, &mut binds, "Model", Some(v));
     }
-    if let Some(v) = p.status {
-        sql.push_str(" AND Status = ?");
-        binds.push(Value::Integer(v));
+    if let Some(v) = p.status.as_deref().filter(|s| !s.is_empty()) {
+        let codes = status_values(v);
+        match codes.len() {
+            0 => {} // 全部非法段：HTTP 入口已先行 400，这里仅不加过滤
+            1 => {
+                sql.push_str(" AND Status = ?");
+                binds.push(Value::Integer(codes[0]));
+            }
+            _ => {
+                sql.push_str(" AND Status IN (");
+                for (i, c) in codes.iter().enumerate() {
+                    if i > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push('?');
+                    binds.push(Value::Integer(*c));
+                }
+                sql.push(')');
+            }
+        }
     }
-    if let Some(v) = p.backend.as_ref().filter(|v| !v.is_empty()) {
-        sql.push_str(" AND Backend = ?");
-        binds.push(Value::Text(v.clone()));
+    if let Some(v) = p.backend.as_ref() {
+        push_exact(&mut sql, &mut binds, "Backend", Some(v));
     }
-    if let Some(v) = p.ip.as_ref().filter(|v| !v.is_empty()) {
-        sql.push_str(" AND IP COLLATE NOCASE >= ? AND IP COLLATE NOCASE < ?");
-        binds.push(Value::Text(v.clone()));
-        binds.push(Value::Text(prefix_upper(v)));
+    if let Some(v) = p.ip.as_ref() {
+        push_prefix_nocase(&mut sql, &mut binds, "IP", Some(v));
     }
-    if let Some(v) = p.client.as_ref().filter(|v| !v.is_empty()) {
-        let pat = like_contains(v);
-        sql.push_str(" AND (ClientName LIKE ? ESCAPE '\\' OR UserAgent LIKE ? ESCAPE '\\')");
-        binds.push(Value::Text(pat.clone()));
-        binds.push(Value::Text(pat));
+    if let Some(v) = p.client.as_ref() {
+        push_client(&mut sql, &mut binds, Some(v));
     }
-    push_opt_text(&mut sql, &mut binds, "SessionId", p.session_id.as_ref());
-    push_opt_text(
+    push_substring(&mut sql, &mut binds, "SessionId", p.session_id.as_ref());
+    push_substring(
         &mut sql,
         &mut binds,
         "ParentSessionId",
         p.parent_session_id.as_ref(),
     );
-    push_opt_text(&mut sql, &mut binds, "RequestId", p.request_id.as_ref());
-    if let Some(v) = p.apikey.as_ref().filter(|v| !v.is_empty()) {
-        sql.push_str(" AND ApiKey = ?");
-        binds.push(Value::Text(v.clone()));
+    push_substring(&mut sql, &mut binds, "RequestId", p.request_id.as_ref());
+    if let Some(v) = p.apikey.as_ref() {
+        push_exact(&mut sql, &mut binds, "ApiKey", Some(v));
     }
 
     let error_mode = p
@@ -747,5 +882,256 @@ mod tests {
         assert_eq!(fts_query("foo bar"), "foo AND bar");
         assert_eq!(fts_query("a b:c"), "a AND b\\:c");
         assert_eq!(fts_query("   "), "");
+    }
+
+    #[test]
+    fn split_multi_variants() {
+        assert_eq!(split_multi("a,b"), vec!["a", "b"]);
+        assert_eq!(split_multi("[a,b]"), vec!["a", "b"]);
+        assert_eq!(split_multi(" [ a , b ] "), vec!["a", "b"]);
+        assert_eq!(split_multi("a,,b"), vec!["a", "b"]);
+        assert_eq!(split_multi("solo"), vec!["solo"]);
+        assert_eq!(split_multi(""), Vec::<&str>::new());
+        assert_eq!(split_multi("   "), Vec::<&str>::new());
+        assert_eq!(split_multi("[ ]"), Vec::<&str>::new());
+        // 未成对的方括号按普通字符处理
+        assert_eq!(split_multi("[a"), vec!["[a"]);
+        assert_eq!(split_multi("a]"), vec!["a]"]);
+        // 超过上限截断
+        let many: String = (0..(MAX_MULTI_VALUES + 10))
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(split_multi(&many).len(), MAX_MULTI_VALUES);
+    }
+
+    /// 单值（无逗号、无方括号）必须生成与多值改造前完全一致的谓词形态，
+    /// 保证存量查询的执行计划与绑定参数不变。
+    #[test]
+    fn single_value_filters_keep_legacy_sql_shape() {
+        let p = ListParams {
+            type_: Some("responses".to_string()),
+            model: Some("gpt".to_string()),
+            status: Some("200".to_string()),
+            backend: Some("alpha".to_string()),
+            ip: Some("192.168.10".to_string()),
+            client: Some("httpx".to_string()),
+            session_id: Some("sess".to_string()),
+            apikey: Some("sk-x".to_string()),
+            ..Default::default()
+        };
+        let (sql, binds) = build_filters(&p);
+        assert!(sql.contains(" AND Type = ?"), "{sql}");
+        assert!(
+            sql.contains(" AND Model COLLATE NOCASE >= ? AND Model COLLATE NOCASE < ?"),
+            "{sql}"
+        );
+        assert!(sql.contains(" AND Status = ?"), "{sql}");
+        assert!(sql.contains(" AND Backend = ?"), "{sql}");
+        assert!(
+            sql.contains(" AND IP COLLATE NOCASE >= ? AND IP COLLATE NOCASE < ?"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(" AND (ClientName LIKE ? ESCAPE '\\' OR UserAgent LIKE ? ESCAPE '\\')"),
+            "{sql}"
+        );
+        assert!(sql.contains(" AND SessionId LIKE ? ESCAPE '\\'"), "{sql}");
+        assert!(sql.contains(" AND ApiKey = ?"), "{sql}");
+        assert!(!sql.contains(" IN ("), "{sql}");
+        assert_eq!(sql.matches('?').count(), binds.len());
+    }
+
+    #[test]
+    fn multi_value_filters_generate_in_or_predicates() {
+        let p = ListParams {
+            type_: Some("chat.completions,responses,anthropic.messages".to_string()),
+            model: Some("gpt,claude".to_string()),
+            status: Some("200,429,500".to_string()),
+            backend: Some("[alpha,beta]".to_string()),
+            ip: Some("10.0.0,192.168".to_string()),
+            client: Some("httpx,curl".to_string()),
+            session_id: Some("s1,s2".to_string()),
+            apikey: Some("sk-a,sk-b".to_string()),
+            ..Default::default()
+        };
+        let (sql, binds) = build_filters(&p);
+        assert!(sql.contains(" AND Type IN (?, ?, ?)"), "{sql}");
+        assert!(
+            sql.contains(" OR Model COLLATE NOCASE >= ? AND Model COLLATE NOCASE < ?"),
+            "{sql}"
+        );
+        assert!(sql.contains(" AND Status IN (?, ?, ?)"), "{sql}");
+        assert!(sql.contains(" AND Backend IN (?, ?)"), "{sql}");
+        assert!(
+            sql.contains(" OR (ClientName LIKE ? ESCAPE '\\' OR UserAgent LIKE ? ESCAPE '\\')"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(" AND (SessionId LIKE ? ESCAPE '\\' OR SessionId LIKE ? ESCAPE '\\')"),
+            "{sql}"
+        );
+        assert!(sql.contains(" AND ApiKey IN (?, ?)"), "{sql}");
+        // 占位符与绑定数一致；status 绑定为整数
+        assert_eq!(sql.matches('?').count(), binds.len());
+        assert!(
+            binds.iter().any(|v| matches!(v, Value::Integer(429))),
+            "{binds:?}"
+        );
+    }
+
+    #[test]
+    fn empty_and_invalid_segments_are_ignored() {
+        // 空串/纯空白/空段：等价于未提供
+        for raw in ["", "   ", ",", " , ", "[]"] {
+            let p = ListParams {
+                type_: Some(raw.to_string()),
+                ..Default::default()
+            };
+            let (sql, binds) = build_filters(&p);
+            assert_eq!(sql, " WHERE 1=1", "raw={raw:?} -> {sql}");
+            assert!(binds.is_empty());
+        }
+        // 非法 status 段被跳过；全部非法时不加过滤（HTTP 入口已先行 400）
+        let p = ListParams {
+            status: Some("abc".to_string()),
+            ..Default::default()
+        };
+        let (sql, _) = build_filters(&p);
+        assert_eq!(sql, " WHERE 1=1");
+        let p = ListParams {
+            status: Some("200,abc".to_string()),
+            ..Default::default()
+        };
+        let (sql, binds) = build_filters(&p);
+        assert!(sql.contains(" AND Status = ?"), "{sql}");
+        assert!(binds.iter().any(|v| matches!(v, Value::Integer(200))));
+    }
+
+    /// 端到端：多值过滤在真实查询路径（query_records_active）上的命中集合。
+    #[tokio::test]
+    async fn multi_value_filter_end_to_end() {
+        let path = temp_db_path("multi_e2e");
+        let store = make_records_db(&path).await;
+
+        let rows: [(i64, i64, &str, &str, i64, &str, &str); 3] = [
+            (1, 1000, "chat.completions", "gpt-4o", 200, "sk-a", "sess-1"),
+            (2, 2000, "responses", "gpt-5", 429, "sk-b", "sess-2"),
+            (
+                3,
+                3000,
+                "anthropic.messages",
+                "claude-x",
+                500,
+                "sk-c",
+                "sess-3",
+            ),
+        ];
+        for (id, tms, ty, model, status, key, sess) in rows {
+            store
+                .execute(
+                    "INSERT INTO records (id, Time, TimeMs, Type, Model, Status, ApiKey, SessionId) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        Value::Integer(id),
+                        Value::Text("2026-08-01 00:00:00.000000".to_string()),
+                        Value::Integer(tms),
+                        Value::Text(ty.to_string()),
+                        Value::Text(model.to_string()),
+                        Value::Integer(status),
+                        Value::Text(key.to_string()),
+                        Value::Text(sess.to_string()),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+
+        let ids = |items: &[JsonValue]| -> Vec<i64> {
+            let mut v: Vec<i64> = items.iter().map(|x| x["id"].as_i64().unwrap()).collect();
+            v.sort();
+            v
+        };
+        let run = |p: ListParams| {
+            let store = store.clone();
+            async move {
+                let (items, _, _, _) = query_records_active(&store, &p).await.unwrap();
+                ids(&items)
+            }
+        };
+
+        // 等值多值：type / status / apikey
+        assert_eq!(
+            run(ListParams {
+                type_: Some("chat.completions,responses".to_string()),
+                ..Default::default()
+            })
+            .await,
+            vec![1, 2]
+        );
+        assert_eq!(
+            run(ListParams {
+                status: Some("429,500".to_string()),
+                ..Default::default()
+            })
+            .await,
+            vec![2, 3]
+        );
+        assert_eq!(
+            run(ListParams {
+                apikey: Some("sk-a,sk-c".to_string()),
+                ..Default::default()
+            })
+            .await,
+            vec![1, 3]
+        );
+        // 方括号语法与裸逗号等价
+        assert_eq!(
+            run(ListParams {
+                type_: Some("[chat.completions,anthropic.messages]".to_string()),
+                ..Default::default()
+            })
+            .await,
+            vec![1, 3]
+        );
+        // 前缀多值：gpt 命中两条，叠加 claude 后全中
+        assert_eq!(
+            run(ListParams {
+                model: Some("gpt".to_string()),
+                ..Default::default()
+            })
+            .await,
+            vec![1, 2]
+        );
+        assert_eq!(
+            run(ListParams {
+                model: Some("gpt,claude".to_string()),
+                ..Default::default()
+            })
+            .await,
+            vec![1, 2, 3]
+        );
+        // 子串多值：session_id
+        assert_eq!(
+            run(ListParams {
+                session_id: Some("sess-1,sess-3".to_string()),
+                ..Default::default()
+            })
+            .await,
+            vec![1, 3]
+        );
+        // 字段间仍是 AND：type∈{chat,responses} 且 status∈{429,500} → 仅 id=2
+        assert_eq!(
+            run(ListParams {
+                type_: Some("chat.completions,responses".to_string()),
+                status: Some("429,500".to_string()),
+                ..Default::default()
+            })
+            .await,
+            vec![2]
+        );
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }

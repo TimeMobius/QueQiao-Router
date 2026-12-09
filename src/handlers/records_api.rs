@@ -12,7 +12,9 @@ use crate::db::engine::Row;
 use crate::db::store::AuditStore;
 // 查询引擎（过滤 DSL / 跨分片查询 / 详情行 / 分面统计）已下沉至 db 层，本模块只做薄封装。
 // `build_filters` 的 re-export 仅为 analysis_endpoint 的既有调用路径保留兼容。
-pub(crate) use crate::db::records_query::{build_filters, row_to_item, text, ListParams};
+pub(crate) use crate::db::records_query::{
+    build_filters, row_to_item, split_multi, text, ListParams,
+};
 use crate::db::records_query::{
     fetch_detail_row, has_payload, query_facets, query_records_active, query_records_multi,
     ShardInput,
@@ -31,6 +33,13 @@ pub async fn list_records(
     State(app_state): State<Arc<AppState>>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // status 支持逗号分隔多值；含非法数字段时直接 400，
+    // 保持旧版 i64 反序列化对非法输入的严格行为（空值/空段视为未提供）。
+    if let Some(raw) = params.status.as_deref() {
+        if split_multi(raw).iter().any(|s| s.parse::<i64>().is_err()) {
+            return Err((StatusCode::BAD_REQUEST, "invalid status".to_string()));
+        }
+    }
     // 仅在提供了 from/to 且命中归档分片时才走跨月检索；否则保持单库路径不变。
     let candidates = app_state
         .archive_registry

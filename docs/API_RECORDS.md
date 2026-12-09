@@ -10,20 +10,40 @@ metrics、不写访问日志，可安全频繁轮询。
 | 参数 | 类型 | 匹配方式 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `from` / `to` | i64 | — | 起止时间（**epoch 毫秒**，含）。提供后（与任一月份归档的 `TimeMs` 范围相交时）启用跨月检索：同时查询当前库与命中的月度归档 |
-| `model` | string | 前缀，大小写不敏感 | `gpt` 命中 `gpt-4o-mini`、`GPT-5.6-Sol` |
-| `ip` | string | 前缀，大小写不敏感 | `192.168.10` 命中 `192.168.10.32` |
-| `apikey` | string | 精确 | 需填完整 Key |
-| `type` | string | 精确 | `chat.completions` / `responses` / `anthropic.messages` |
-| `backend` | string | 精确 | 上游客户端名 |
-| `status` | i64 | 精确 | HTTP 状态码 |
-| `client` | string | 子串 | 同时匹配 `ClientName` 或 `UserAgent` |
-| `session_id` | string | 子串 | 按 `SessionId`（界面「会话 ID」）检索；来源请求头 `x-session-id`（见下「ID 字段与请求头对应关系」） |
-| `parent_session_id` | string | 子串 | 按 `ParentSessionId`（界面「父会话 ID」）检索；来源请求头 `x-parent-session-id`（见下「ID 字段与请求头对应关系」） |
-| `request_id` | string | 子串 | 按 `RequestId`（界面「请求 ID」）检索；来源为 `x-request-id` / `x-trace-id` / `request-id` / `x-correlation-id` 中第一个非空（见下「ID 字段与请求头对应关系」） |
-| `q` | string | 见下 | 关键词检索 |
+| `model` | string（支持多值） | 前缀，大小写不敏感 | `gpt` 命中 `gpt-4o-mini`、`GPT-5.6-Sol` |
+| `ip` | string（支持多值） | 前缀，大小写不敏感 | `192.168.10` 命中 `192.168.10.32` |
+| `apikey` | string（支持多值） | 精确 | 需填完整 Key |
+| `type` | string（支持多值） | 精确 | `chat.completions` / `responses` / `anthropic.messages` |
+| `backend` | string（支持多值） | 精确 | 上游客户端名 |
+| `status` | 整数（支持多值） | 精确 | HTTP 状态码，如 `429,500`；非法数字段返回 **400** |
+| `client` | string（支持多值） | 子串 | 同时匹配 `ClientName` 或 `UserAgent` |
+| `session_id` | string（支持多值） | 子串 | 按 `SessionId`（界面「会话 ID」）检索；来源请求头 `x-session-id`（见下「ID 字段与请求头对应关系」） |
+| `parent_session_id` | string（支持多值） | 子串 | 按 `ParentSessionId`（界面「父会话 ID」）检索；来源请求头 `x-parent-session-id`（见下「ID 字段与请求头对应关系」） |
+| `request_id` | string（支持多值） | 子串 | 按 `RequestId`（界面「请求 ID」）检索；来源为 `x-request-id` / `x-trace-id` / `request-id` / `x-correlation-id` 中第一个非空（见下「ID 字段与请求头对应关系」） |
+| `q` | string | 见下 | 关键词检索（**不支持多值**，保持单值） |
 | `errors` | `1` | — | 仅返回 `Status >= 400` |
 | `cursor` | string | — | 翻页游标，对客户端**不透明**：单月为 `"<TimeMs>:<id>"`，跨月为 `"<TimeMs>:<id>:<shard>"` |
 | `limit` | i64 | — | 每页条数，默认 50，范围 1–500 |
+
+### 多值参数（逗号分隔）
+
+`model` / `ip` / `apikey` / `type` / `backend` / `status` / `client` / `session_id` /
+`parent_session_id` / `request_id` 这 10 个字段支持**逗号分隔的多值**：
+
+- 语法 `field=v1,v2`；也容忍成对的外层方括号 `field=[v1,v2]`（curl 直发方括号会被
+  URL 校验拒绝，需写成 `%5Bv1,v2%5D`；浏览器与常规 HTTP 库会自动编码）；
+- 每段自动 trim，空段忽略；**单值（无逗号）与旧行为完全等价**，执行计划不变；
+- **字段内多值为 OR**，字段之间仍为 AND：`type=chat.completions,responses&status=429,500`
+  表示「type 属于两者之一 **且** status 属于两者之一」；
+- 等值字段（`type`/`backend`/`apikey`/`status`）生成 `IN (…)`；前缀字段（`model`/`ip`）
+  生成多个范围谓词的 OR；子串字段（`client`/`session_id`/`parent_session_id`/`request_id`）
+  生成多个 `LIKE` 的 OR；
+- 每字段上限 **50 个值**，超出部分静默截断（与 `limit` 的 clamp 风格一致）；
+- 值本身含逗号时：子串字段拆段后按 OR 匹配（语义变宽，不会漏）；精确字段会被拆散导致
+  查不到（现实 Key/枚举值不含逗号，风险可忽略）；
+- `status` 每段解析为整数，任一段非法即返回 **400**（与旧版 i64 反序列化的严格行为一致）；
+  空值 `status=` 视为未提供；
+- `q` / `from` / `to` / `errors` / `cursor` / `limit` 保持单值。
 
 `q` 按长度分支：**≥2 字符** 走 Turso 单列 ngram FTS + `instr` 残余谓词；**1 字符** 走
 `SearchText LIKE '%x%'`。多词按空白切分后 AND。FTS 索引默认只覆盖每段 512 字节
@@ -90,6 +110,8 @@ curl 'http://127.0.0.1:8000/dashboard/api/records?apikey=sk-xxxxxxxx'
 curl 'http://127.0.0.1:8000/dashboard/api/records?q=模型路由'
 curl 'http://127.0.0.1:8000/dashboard/api/records?from=1789629022325&to=1789639720742&errors=1'
 curl 'http://127.0.0.1:8000/dashboard/api/records?limit=20&cursor=1789639720742:273'
+curl 'http://127.0.0.1:8000/dashboard/api/records?type=chat.completions,responses&status=429,500'
+curl 'http://127.0.0.1:8000/dashboard/api/records?model=%5Bgpt,claude%5D&session_id=sess-1,sess-2'
 ```
 
 ---
