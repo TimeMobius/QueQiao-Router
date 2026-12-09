@@ -34,6 +34,48 @@ fn is_default(value: &u64) -> bool {
     *value == 0
 }
 
+#[derive(Serialize)]
+struct ReadyResponse {
+    status: &'static str,
+    /// `attached` | `standby`
+    audit: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
+}
+
+/// Readiness endpoint for orchestrators (Kubernetes Service, external LB).
+///
+/// 200 **only** while this process owns the audit database. In a multi-replica
+/// deployment the Service must route traffic only to pods returning 200 — that
+/// is what keeps "who writes the audit database" and "who serves traffic" on
+/// the same pod. A standby returns 503 while staying alive (`/health` is still
+/// 200), so it is neither restarted nor sent requests.
+///
+/// Deliberately ignores config health: a broken config is a fleet-wide problem
+/// and pulling traffic does not help; `/health` keeps reporting it.
+pub async fn ready_check(State(app_state): State<Arc<AppState>>) -> Response {
+    if app_state.audit_attached().await {
+        return Json(ReadyResponse {
+            status: "ready",
+            audit: "attached",
+            hint: None,
+        })
+        .into_response();
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ReadyResponse {
+            status: "not-ready",
+            audit: "standby",
+            hint: Some(
+                "another instance holds the audit database; this pod takes over \
+                 automatically once that lock is released",
+            ),
+        }),
+    )
+        .into_response()
+}
+
 /// Health check endpoint.
 ///
 /// Liveness **and** config readiness: a deleted, unreadable, invalid or

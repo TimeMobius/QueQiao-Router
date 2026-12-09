@@ -45,6 +45,8 @@ pub fn create_router(app_state: Arc<AppState>) -> Router {
 
     let mut router = Router::new()
         .route("/health", get(health::health_check))
+        // 编排器就绪探针：只有持有审计库的实例返回 200（多副本时 Service 只导流给它）
+        .route("/ready", get(health::ready_check))
         .route("/favicon.ico", get(favicon_redirect))
         .route("/v1/models", get(models::get_models))
         .route("/v1/chat/completions", post(chat::handle_chat_completion))
