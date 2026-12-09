@@ -123,6 +123,8 @@ docker run -d \
 > `AUDIT_DB_STANDBY=1`：它们照常启动并对外服务（路由请求不依赖审计库），只是把审计记录丢弃并计入
 > `dropped`，同时后台每 `AUDIT_DB_RETRY_SEC` 秒重试一次，等持有者退出后自动接管（文件锁本身就是选主，
 > 不需要把 VIP 状态告诉网关）。`/health` 的 `audit` 字段会显示 `attached` / `standby`。
+> Kubernetes 下「keepalived notify 起停 Pod」的完整实施（每节点一个 Deployment、脚本、RBAC、
+> 时序与排障）见 [《高可用部署：keepalived 起停 + Kubernetes Pod》](docs/HIGH_AVAILABILITY.md)。
 
 ---
 
