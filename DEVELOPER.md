@@ -148,8 +148,11 @@ Request
 - turso 的 async facade **不卸载 IO**：语句 future 的 pread/pwrite/fsync 在 poll 它的
   tokio worker 上同步执行（`turso_core::io::unix`）。审计库落在网络文件系统上时，一次卡死的
   IO 会钉住一个 worker 直到内核返回。定时维护任务已在 `db-maintenance` 独立线程上
-  （`src/db/maintenance.rs`），请求路径的读写由全局闸门（`src/db/gate.rs`）限制在
-  `DB_MAX_INFLIGHT`（默认 32）以内并快速失败；把全部 DB IO 搬到独立 runtime 仍是后续改动。
+  （`src/db/maintenance.rs`）；请求路径的读写、以及**建库/建连**（归档 lazy open、rollup
+  库首次打开、standby 接管、reader 池新建连接）都由全局闸门（`src/db/gate.rs`）限制在
+  `DB_MAX_INFLIGHT`（默认 32，最少 2）以内并快速失败。两个刻意的例外：月度轮转打开新库、
+  启动时 `init_db`——它们失败会导致节点永久失去审计（轮转已经 rename 过旧库），所以宁可
+  占一个 worker 也不接受被闸门拒绝。把全部 DB IO 搬到独立 runtime 仍是后续改动。
 - `check-api-auth` feature 通过 `include!` 引用仓库外的 `../Check_API/auth-lib`，
   独立克隆时不能启用该 feature。
 

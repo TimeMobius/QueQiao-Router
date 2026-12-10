@@ -155,6 +155,9 @@ async fn rotate_locked(app_state: &Arc<AppState>, seal_yyyymm: i32) {
     info!("Database archived successfully.");
 
     info!("Re-initializing audit database after rotation.");
+    // 刻意**不**走全局闸门：旧库已经 rename 成归档、写队列已 seal，这一次
+    // 打开如果因为饱和被拒，本节点会永久失去审计（`AuditReason::RotationFailed`
+    // 不会自愈）。轮转每月一次、只占一个 worker，不值得为它引入这种风险。
     match crate::db::init_db().await {
         Ok(new_db) => {
             *app_state.db.write().await = Some(new_db.clone());

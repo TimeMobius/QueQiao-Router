@@ -238,7 +238,12 @@ impl AuditStore {
             crate::db::turso_schema::init_v8_schema(&write_conn, with_fts).await?;
         }
 
-        let readers = ReaderPool::new(db.clone(), DEFAULT_MAX_READERS, Duration::from_secs(5));
+        let readers = ReaderPool::new(
+            db.clone(),
+            DEFAULT_MAX_READERS,
+            Duration::from_secs(5),
+            Arc::clone(&gate),
+        );
         Ok(Arc::new(AuditStore {
             path,
             db,

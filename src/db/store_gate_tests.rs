@@ -32,19 +32,22 @@ async fn open(
 
 #[tokio::test]
 async fn saturated_gate_fails_fast_and_recovers_after_guard_drop() {
-    let (path, store, gate) = open("saturate", 1, Duration::from_millis(40)).await;
+    let (path, store, gate) = open("saturate", 2, Duration::from_millis(40)).await;
 
-    let writer = store.write().await.unwrap();
-    assert_eq!(gate.snapshot().inflight, 1);
+    // 用光全部名额（闸门下界是 2），此后任何读数都必须立刻失败。
+    let first = gate.acquire().await.unwrap();
+    let second = gate.acquire().await.unwrap();
+    assert_eq!(gate.snapshot().inflight, 2);
 
     match store.read().await {
-        Err(DbError::GateTimeout { limit, .. }) => assert_eq!(limit, 1),
+        Err(DbError::GateTimeout { .. }) => {}
         Err(other) => panic!("expected GateTimeout, got: {other}"),
         Ok(_) => panic!("expected GateTimeout, got a reader guard"),
     }
     assert_eq!(gate.snapshot().rejected, 1);
 
-    drop(writer);
+    drop(first);
+    drop(second);
     assert_eq!(gate.snapshot().inflight, 0);
 
     let reader = store.read().await.expect("permit must come back on drop");
@@ -83,9 +86,10 @@ async fn ordinary_reads_and_writes_return_their_permits() {
 
 #[tokio::test]
 async fn convenience_query_reports_gate_timeout_instead_of_hanging() {
-    let (path, store, _gate) = open("convenience", 1, Duration::from_millis(30)).await;
+    let (path, store, gate) = open("convenience", 2, Duration::from_millis(30)).await;
 
-    let held = store.write().await.unwrap();
+    let first = gate.acquire().await.unwrap();
+    let second = gate.acquire().await.unwrap();
     let started = std::time::Instant::now();
     match store.query("SELECT 1", Vec::new()).await {
         Err(DbError::GateTimeout { .. }) => {}
@@ -98,7 +102,8 @@ async fn convenience_query_reports_gate_timeout_instead_of_hanging() {
         started.elapsed()
     );
 
-    drop(held);
+    drop(first);
+    drop(second);
     assert!(store.query("SELECT 1", Vec::new()).await.is_ok());
 
     let _ = std::fs::remove_file(&path);

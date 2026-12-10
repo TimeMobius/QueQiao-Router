@@ -19,6 +19,8 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use turso::{Builder, Connection, Database};
 
+use crate::db::gate::Gate;
+
 pub use turso::Value;
 
 /// Errors surfaced by the storage engine.
@@ -78,6 +80,15 @@ impl DbError {
             self,
             DbError::Driver(turso::Error::Busy(_) | turso::Error::BusySnapshot(_))
         )
+    }
+
+    /// 瞬时错误：过一会儿再来可能就好了，**不代表**数据/文件坏了。
+    ///
+    /// 与 [`DbError::is_retryable`] 的区别：那个回答「重试这条语句是否有意义」，
+    /// 这个回答「要不要把资源标记为永久失败」（例如归档扫描的 `failed` 集合与
+    /// 隔离改名）。闸门饱和就属于前者——绝不能因为它把健康的归档库隔离掉。
+    pub fn is_transient(&self) -> bool {
+        self.is_busy() || matches!(self, DbError::GateTimeout { .. } | DbError::PoolTimeout(_))
     }
 
     /// Write-write conflict under MVCC; the caller may retry.
@@ -499,6 +510,8 @@ pub struct ReaderPool {
     inner: Arc<ReaderPoolInner>,
     permits: Arc<Semaphore>,
     timeout: Duration,
+    /// 新建连接要占全局在飞名额：带 FTS 的库在 NFS 上建连要重扫索引目录。
+    gate: Arc<Gate>,
 }
 
 struct ReaderPoolInner {
@@ -507,7 +520,7 @@ struct ReaderPoolInner {
 }
 
 impl ReaderPool {
-    pub fn new(db: Db, max_readers: usize, timeout: Duration) -> Self {
+    pub fn new(db: Db, max_readers: usize, timeout: Duration, gate: Arc<Gate>) -> Self {
         Self {
             inner: Arc::new(ReaderPoolInner {
                 db,
@@ -515,19 +528,27 @@ impl ReaderPool {
             }),
             permits: Arc::new(Semaphore::new(max_readers.max(1))),
             timeout,
+            gate,
         }
     }
 
     pub async fn acquire(&self) -> Result<ReaderGuard, DbError> {
-        let permit = tokio::time::timeout(self.timeout, self.permits.clone().acquire_owned())
+        let pool_permit = tokio::time::timeout(self.timeout, self.permits.clone().acquire_owned())
             .await
             .map_err(|_| DbError::PoolTimeout(self.timeout))?
             .map_err(|_| DbError::Closed)?;
-        let conn = self.take_idle().unwrap_or(self.inner.db.connect()?);
+        // 复用空闲连接不产生 IO，不占名额；只有真正新建连接时才过闸门。
+        let conn = match self.take_idle() {
+            Some(conn) => conn,
+            None => {
+                let _gate_permit = self.gate.acquire().await?;
+                self.inner.db.connect()?
+            }
+        };
         Ok(ReaderGuard {
             inner: Arc::clone(&self.inner),
             conn: Some(conn),
-            _permit: permit,
+            _permit: pool_permit,
         })
     }
 
@@ -639,10 +660,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reader_pool_connect_is_gated_but_reuse_is_not() {
+        let path = temp_db_path("pool-gate");
+        let db = Db::open(&path, OpenOptions::default()).await.unwrap();
+        let gate = std::sync::Arc::new(Gate::new(2, Duration::from_millis(30)));
+        let pool = ReaderPool::new(db, 1, Duration::from_secs(1), gate.clone());
+
+        // 空池 + 名额用尽：建连要走闸门，拿不到名额就快速失败。
+        let first = gate.acquire().await.unwrap();
+        let second = gate.acquire().await.unwrap();
+        match pool.acquire().await {
+            Err(DbError::GateTimeout { .. }) => {}
+            Err(other) => panic!("expected GateTimeout, got: {other}"),
+            Ok(_) => panic!("expected GateTimeout, got a reader"),
+        }
+        drop(first);
+        drop(second);
+
+        // 名额空出来后建连成功，连接落回池中。
+        let guard = pool
+            .acquire()
+            .await
+            .expect("connect must succeed with a free permit");
+        drop(guard);
+
+        // 复用空闲连接不产生 IO，不占名额。
+        let held = gate.acquire().await.unwrap();
+        let guard = pool
+            .acquire()
+            .await
+            .expect("idle reuse must not need a permit");
+        drop(guard);
+        drop(held);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gate_timeout_is_transient_but_not_lock_contention() {
+        let error = DbError::GateTimeout {
+            limit: 32,
+            timeout: Duration::from_millis(1),
+        };
+        // 瞬时：归档扫描不能因此把健康库写进 failed 集合并隔离改名。
+        assert!(error.is_transient());
+        assert!(error.is_retryable());
+        assert!(!error.is_lock_contention());
+        assert!(!DbError::Shape("broken".to_string()).is_transient());
+    }
+
+    #[tokio::test]
     async fn reader_pool_reuses_connections_after_drop() {
         let path = temp_db_path("pool-reuse");
         let db = Db::open(&path, OpenOptions::default()).await.unwrap();
-        let pool = ReaderPool::new(db, 2, Duration::from_secs(1));
+        let pool = ReaderPool::new(db, 2, Duration::from_secs(1), crate::db::gate::global());
 
         {
             let guard = pool.acquire().await.unwrap();
@@ -663,7 +734,7 @@ mod tests {
     async fn reader_pool_bounds_and_debug() {
         let path = temp_db_path("pool");
         let db = Db::open(&path, OpenOptions::default()).await.unwrap();
-        let pool = ReaderPool::new(db, 2, Duration::from_secs(1));
+        let pool = ReaderPool::new(db, 2, Duration::from_secs(1), crate::db::gate::global());
         let a = pool.acquire().await.unwrap();
         let b = pool.acquire().await.unwrap();
         assert!(pool

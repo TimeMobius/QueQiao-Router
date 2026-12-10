@@ -127,7 +127,7 @@ impl ArchiveRegistry {
             tasks.push(tokio::spawn(async move {
                 let _permit = sem.acquire().await;
                 let mut notices: Vec<String> = Vec::new();
-                let (opened, busy, quarantine) = match open_archive_shard(&path, &stem).await {
+                let (opened, transient, quarantine) = match open_archive_shard(&path, &stem).await {
                     Ok(Some(shard)) => (Some(shard), false, false),
                     Ok(None) => {
                         if migration_disabled {
@@ -137,16 +137,18 @@ impl ArchiveRegistry {
                         }
                     }
                     Err(e) => {
-                        let busy = e.is_busy();
+                        // 闸门饱和 / 连接池超时只是「稍后再来」，不能当成库坏了：
+                        // 误判会把这个分片写进 failed 集合并隔离改名。
+                        let transient = e.is_transient();
                         notices.push(format!(
                             "archive shard '{}' open failed: {}",
                             path.display(),
                             e
                         ));
-                        (None, busy, !busy)
+                        (None, transient, !transient)
                     }
                 };
-                (stem, path, opened, notices, quarantine, busy)
+                (stem, path, opened, notices, quarantine, transient)
             }));
         }
 
@@ -167,8 +169,8 @@ impl ArchiveRegistry {
         }
         // 按文件名排序后统一登记，保证日志与登记顺序稳定（不受目录遍历顺序影响）。
         completed.sort_by(|a, b| a.0.cmp(&b.0));
-        for (stem, path, shard, notices, quarantine, busy) in completed {
-            if shard.is_none() && !busy {
+        for (stem, path, shard, notices, quarantine, transient) in completed {
+            if shard.is_none() && !transient {
                 self.failed.lock().await.insert(stem.clone());
             }
             for notice in notices {
@@ -212,8 +214,10 @@ impl ArchiveRegistry {
         stem: &str,
         notices: &mut Vec<String>,
     ) -> (Option<ArchiveShard>, bool, bool) {
+        // 迁移内部既会建库也会写库（写入自己会过闸门），这里不再套一层名额，
+        // 避免同一任务嵌套获取；迁移本身是低频一次性动作。
         if let Err(e) = crate::db::migrate::migrate_path_to_v8(path).await {
-            let busy = e.is_busy();
+            let busy = e.is_transient();
             notices.push(format!(
                 "Legacy archive migration failed for '{}': {}",
                 path.display(),
@@ -240,7 +244,7 @@ impl ArchiveRegistry {
                 (None, false, false)
             }
             Err(e) => {
-                let busy = e.is_busy();
+                let busy = e.is_transient();
                 notices.push(format!(
                     "archive shard '{}' open failed: {}",
                     path.display(),
@@ -361,6 +365,49 @@ fn archive_stem_for_path(path: &Path) -> Option<&str> {
 
 /// 以只读方式打开归档；缺少 `TimeMs` 的遗留库返回 `Ok(None)` 并告警。
 async fn open_archive_shard(path: &Path, id: &str) -> Result<Option<ArchiveShard>, DbError> {
+    let Some(store) = open_archive_store(path).await? else {
+        return Ok(None);
+    };
+
+    // 建库/建连已结束，下面两条查询各自走 `AuditStore` 的闸门。
+    let columns = store
+        .query("PRAGMA table_info(records)", Vec::new())
+        .await?;
+    let has_time_ms = columns
+        .iter()
+        .any(|row| row.get_opt_str(1).ok().flatten() == Some("TimeMs"));
+    if !has_time_ms {
+        warn!(
+            "Legacy archive without TimeMs column detected: {}",
+            path.display()
+        );
+        return Ok(None);
+    }
+
+    let bounds = store
+        .query_one("SELECT MIN(TimeMs), MAX(TimeMs) FROM records", Vec::new())
+        .await?;
+    let (min_ms, max_ms) = match bounds {
+        Some(row) => (row.get_opt_i64(0)?, row.get_opt_i64(1)?),
+        None => (None, None),
+    };
+
+    Ok(Some(ArchiveShard {
+        id: id.to_string(),
+        path: path.to_path_buf(),
+        min_ms,
+        max_ms,
+        store,
+    }))
+}
+
+/// 归档库的打开本体：遗留 journal 恢复 + schema 探测 + 建连。
+///
+/// 整段占一个全局在飞名额：`Db::open` 与 `db.connect()` 是这条路径上最贵的
+/// IO（NFS 上带 FTS 的库建连要重扫索引目录），不能绕过闸门。
+async fn open_archive_store(path: &Path) -> Result<Option<Arc<AuditStore>>, DbError> {
+    let _permit = crate::db::gate::acquire().await?;
+
     let journal_path = PathBuf::from(format!("{}-journal", path.display()));
     // 存在性检查与 journal 清理都是 NFS 同步 RPC，统一放到阻塞线程池。
     let has_journal = {
@@ -439,36 +486,7 @@ async fn open_archive_shard(path: &Path, id: &str) -> Result<Option<ArchiveShard
     }
 
     let store = AuditStore::open(path, true, Duration::from_secs(5)).await?;
-
-    let columns = store
-        .query("PRAGMA table_info(records)", Vec::new())
-        .await?;
-    let has_time_ms = columns
-        .iter()
-        .any(|row| row.get_opt_str(1).ok().flatten() == Some("TimeMs"));
-    if !has_time_ms {
-        warn!(
-            "Legacy archive without TimeMs column detected: {}",
-            path.display()
-        );
-        return Ok(None);
-    }
-
-    let bounds = store
-        .query_one("SELECT MIN(TimeMs), MAX(TimeMs) FROM records", Vec::new())
-        .await?;
-    let (min_ms, max_ms) = match bounds {
-        Some(row) => (row.get_opt_i64(0)?, row.get_opt_i64(1)?),
-        None => (None, None),
-    };
-
-    Ok(Some(ArchiveShard {
-        id: id.to_string(),
-        path: path.to_path_buf(),
-        min_ms,
-        max_ms,
-        store,
-    }))
+    Ok(Some(store))
 }
 
 /// 是否通过 `ARCHIVE_LEGACY_MIGRATION=skip` 禁用遗留归档就地迁移。

@@ -26,6 +26,9 @@ pub const DEFAULT_MAX_INFLIGHT: usize = 32;
 /// 默认许可等待上限。
 pub const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 1_000;
 
+/// 下限取 2 而不是 1：迁移/接管路径里存在「持有一个名额、内部写入再取一个」的
+/// 嵌套获取，配成 1 会让这些路径永远超时。
+const MIN_INFLIGHT_LIMIT: usize = 2;
 const MAX_INFLIGHT_LIMIT: usize = 4_096;
 const MAX_ACQUIRE_TIMEOUT_MS: u64 = 60_000;
 /// 饱和告警的最小间隔，避免每个被拒请求刷一行日志。
@@ -36,6 +39,16 @@ static GLOBAL: Lazy<Arc<Gate>> = Lazy::new(|| Arc::new(Gate::from_env()));
 /// 进程内共享的闸门。所有 `AuditStore`（含归档分片）都用它。
 pub fn global() -> Arc<Gate> {
     Arc::clone(&GLOBAL)
+}
+
+/// 便捷入口：从全局闸门取一个名额。
+///
+/// 用于**不经过 `AuditStore`** 但同样会做慢 IO 的建库/建连路径（归档 lazy
+/// open、rollup 库首次打开、standby 接管）。注意不要在已持有名额的代码里再次
+/// 调用——嵌套获取会把名额需求放大一倍。
+pub async fn acquire() -> Result<OwnedSemaphorePermit, DbError> {
+    let gate = global();
+    gate.acquire().await
 }
 
 /// 闸门的可观测快照（由 `/metrics` 抓取时更新）。
@@ -62,7 +75,7 @@ pub struct Gate {
 
 impl Gate {
     pub fn new(limit: usize, timeout: Duration) -> Self {
-        let limit = limit.clamp(1, MAX_INFLIGHT_LIMIT);
+        let limit = limit.clamp(MIN_INFLIGHT_LIMIT, MAX_INFLIGHT_LIMIT);
         let timeout = timeout
             .max(Duration::from_millis(1))
             .min(Duration::from_millis(MAX_ACQUIRE_TIMEOUT_MS));
@@ -191,16 +204,19 @@ mod tests {
 
     #[tokio::test]
     async fn saturated_gate_rejects_within_timeout() {
-        let gate = Gate::new(1, SHORT);
-        let first = gate.acquire().await.unwrap();
+        let gate = Gate::new(MIN_INFLIGHT_LIMIT, SHORT);
+        let mut held = Vec::new();
+        for _ in 0..MIN_INFLIGHT_LIMIT {
+            held.push(gate.acquire().await.unwrap());
+        }
 
         let started = std::time::Instant::now();
-        let second = gate.acquire().await;
+        let rejected = gate.acquire().await;
         let elapsed = started.elapsed();
 
-        match second {
+        match rejected {
             Err(DbError::GateTimeout { limit, timeout }) => {
-                assert_eq!(limit, 1);
+                assert_eq!(limit, MIN_INFLIGHT_LIMIT);
                 assert_eq!(timeout, SHORT);
             }
             other => panic!("expected GateTimeout, got {other:?}"),
@@ -208,9 +224,9 @@ mod tests {
         assert!(elapsed >= SHORT, "rejected too early: {elapsed:?}");
         assert_eq!(gate.snapshot().rejected, 1);
 
-        drop(first);
-        let third = gate.acquire().await.expect("permit must be reusable");
-        drop(third);
+        held.clear();
+        let reused = gate.acquire().await.expect("permit must be reusable");
+        drop(reused);
         assert_eq!(gate.snapshot().inflight, 0);
     }
 
@@ -235,8 +251,11 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_permits_are_granted_in_order_after_release() {
-        let gate = Arc::new(Gate::new(1, Duration::from_secs(5)));
-        let held = gate.acquire().await.unwrap();
+        let gate = Arc::new(Gate::new(MIN_INFLIGHT_LIMIT, Duration::from_secs(5)));
+        let mut held = Vec::new();
+        for _ in 0..MIN_INFLIGHT_LIMIT {
+            held.push(gate.acquire().await.unwrap());
+        }
 
         let waiter = {
             let gate = Arc::clone(&gate);
@@ -263,7 +282,7 @@ mod tests {
 
     #[test]
     fn limit_and_timeout_are_clamped_to_a_sane_range() {
-        assert_eq!(Gate::new(0, SHORT).limit(), 1);
+        assert_eq!(Gate::new(0, SHORT).limit(), MIN_INFLIGHT_LIMIT);
         assert_eq!(Gate::new(usize::MAX, SHORT).limit(), MAX_INFLIGHT_LIMIT);
         assert_eq!(
             Gate::new(1, Duration::ZERO).timeout(),
