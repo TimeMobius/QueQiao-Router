@@ -6,6 +6,7 @@ pub(crate) mod aggregate;
 pub mod archive;
 pub mod engine;
 pub mod extract;
+pub mod gate;
 pub mod legacy;
 pub mod maintenance;
 pub mod migrate;

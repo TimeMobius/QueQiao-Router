@@ -624,7 +624,7 @@ async fn execute_batch(
     record_values: Vec<Value>,
     payload_batch: Option<PayloadBatch>,
 ) -> Result<(), DbError> {
-    let conn = store.write().await;
+    let conn = store.write().await?;
     conn.begin_immediate().await?;
     let result = async {
         conn.execute(record_sql, record_values).await?;
@@ -652,7 +652,7 @@ async fn reset_store(store: Option<&Arc<AuditStore>>) -> Result<u64, DbError> {
         .await?
         .map(|row| row.get_i64(0).unwrap_or(0))
         .unwrap_or(0);
-    let conn = store.write().await;
+    let conn = store.write().await?;
     conn.begin_immediate().await?;
     let result = async {
         conn.execute("DELETE FROM payloads", Vec::new()).await?;

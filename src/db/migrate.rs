@@ -326,7 +326,7 @@ async fn run_copy(
             .await
             .map_err(crate::db::map_sqlx_error)?;
 
-        let conn = target.write().await;
+        let conn = target.write().await?;
         conn.begin_immediate().await?;
         let batch_result = async {
             for row in &rows {

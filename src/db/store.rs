@@ -4,15 +4,17 @@
 //! Rotation swaps the whole `Arc<AuditStore>`; in-flight readers keep their
 //! clone (and therefore the old inode) while new requests use the new store.
 
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit};
 
 use crate::db::engine::{
     self, Db, DbConn, DbError, OpenOptions, ReaderGuard, ReaderPool, Row, Value,
 };
+use crate::db::gate::{self, Gate};
 
 /// Default number of concurrent readers for one shard.
 pub const DEFAULT_MAX_READERS: usize = 8;
@@ -24,6 +26,43 @@ pub struct AuditStore {
     write: Mutex<DbConn>,
     readers: ReaderPool,
     read_only: bool,
+    /// 进程级在飞操作上限；所有分片共用同一个 [`Gate`]（见 `db::gate`）。
+    gate: Arc<Gate>,
+}
+
+/// 持有全局在飞许可的写连接。
+///
+/// 通过 `Deref`/`DerefMut` 暴露成 [`DbConn`]，调用点写法与直接持有
+/// `MutexGuard<DbConn>` 时一致；许可随本 guard 一起 Drop 归还。
+pub struct StoreWrite<'a> {
+    conn: MutexGuard<'a, DbConn>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Deref for StoreWrite<'_> {
+    type Target = DbConn;
+    fn deref(&self) -> &DbConn {
+        &self.conn
+    }
+}
+
+impl DerefMut for StoreWrite<'_> {
+    fn deref_mut(&mut self) -> &mut DbConn {
+        &mut self.conn
+    }
+}
+
+/// 持有全局在飞许可的读连接（`Deref` 到 [`DbConn`]）。
+pub struct StoreRead {
+    conn: ReaderGuard,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Deref for StoreRead {
+    type Target = DbConn;
+    fn deref(&self) -> &DbConn {
+        Deref::deref(&self.conn)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +153,17 @@ impl AuditStore {
         Self::open_with_fts(path, read_only, busy_timeout, true).await
     }
 
+    /// 测试入口：允许注入自定义闸门，避免与进程级闸门的状态互相干扰。
+    #[cfg(test)]
+    pub(crate) async fn open_with_gate(
+        path: impl AsRef<Path>,
+        read_only: bool,
+        busy_timeout: Duration,
+        gate: Arc<Gate>,
+    ) -> Result<Arc<AuditStore>, DbError> {
+        Self::open_inner(path, read_only, busy_timeout, true, gate).await
+    }
+
     /// Open a writable database without the FTS index; call
     /// [`AuditStore::create_fts_index`] after a bulk load.
     pub async fn open_deferred_fts(
@@ -128,6 +178,16 @@ impl AuditStore {
         read_only: bool,
         busy_timeout: Duration,
         with_fts: bool,
+    ) -> Result<Arc<AuditStore>, DbError> {
+        Self::open_inner(path, read_only, busy_timeout, with_fts, gate::global()).await
+    }
+
+    async fn open_inner(
+        path: impl AsRef<Path>,
+        read_only: bool,
+        busy_timeout: Duration,
+        with_fts: bool,
+        gate: Arc<Gate>,
     ) -> Result<Arc<AuditStore>, DbError> {
         let path = path.as_ref().to_path_buf();
         let opts = OpenOptions {
@@ -185,6 +245,7 @@ impl AuditStore {
             write: Mutex::new(write_conn),
             readers,
             read_only,
+            gate,
         }))
     }
 
@@ -200,14 +261,30 @@ impl AuditStore {
         &self.db
     }
 
-    /// Acquire the single write connection. Writes are serialized in-process.
-    pub async fn write(&self) -> MutexGuard<'_, DbConn> {
-        self.write.lock().await
+    /// Acquire the single write connection and a global in-flight permit.
+    ///
+    /// 先排队拿连接、再拿闸门许可：等 `Mutex`/连接池是纯异步的（不占 worker），
+    /// 真正可能钉住线程的是拿到连接之后的那次 IO。许可必须包住整段使用期——
+    /// 由返回的 guard 持有，Drop 时归还。
+    pub async fn write(&self) -> Result<StoreWrite<'_>, DbError> {
+        let conn = self.write.lock().await;
+        let permit = self.gate.acquire().await?;
+        Ok(StoreWrite {
+            conn,
+            _permit: permit,
+        })
     }
 
-    /// Acquire a pooled reader connection.
-    pub async fn read(&self) -> Result<ReaderGuard, DbError> {
-        self.readers.acquire().await
+    /// Acquire a pooled reader connection and a global in-flight permit.
+    ///
+    /// 顺序同 [`AuditStore::write`]：先连接、后许可，避免排队等待占用名额。
+    pub async fn read(&self) -> Result<StoreRead, DbError> {
+        let conn = self.readers.acquire().await?;
+        let permit = self.gate.acquire().await?;
+        Ok(StoreRead {
+            conn,
+            _permit: permit,
+        })
     }
 
     /// Convenience: run a read query on a pooled connection.
@@ -230,25 +307,25 @@ impl AuditStore {
 
     /// Convenience: run one write statement on the serialized write connection.
     pub async fn execute(&self, sql: impl AsRef<str>, params: Vec<Value>) -> Result<u64, DbError> {
-        self.write().await.execute(sql, params).await
+        self.write().await?.execute(sql, params).await
     }
 
     /// Merge FTS segments after runtime writes; keeps query latency bounded.
     pub async fn optimize_fts(&self) -> Result<(), DbError> {
-        let conn = self.write().await;
+        let conn = self.write().await?;
         conn.execute_batch("OPTIMIZE INDEX").await
     }
 
     /// Build the FTS index after a bulk load (deferred-FTS mode).
     pub async fn create_fts_index(&self) -> Result<(), DbError> {
-        let conn = self.write().await;
+        let conn = self.write().await?;
         crate::db::turso_schema::create_fts(&conn).await
     }
 
     /// Flush and truncate the WAL. Called before sealing a shard and by the
     /// periodic checkpoint task.
     pub async fn checkpoint_truncate(&self) -> Result<(), DbError> {
-        let conn = self.write().await;
+        let conn = self.write().await?;
         let rows = conn
             .query("PRAGMA wal_checkpoint(TRUNCATE)", Vec::new())
             .await?;
@@ -312,6 +389,10 @@ mod probe_tests;
 #[cfg(test)]
 #[path = "store_checkpoint_tests.rs"]
 mod checkpoint_busy_tests;
+
+#[cfg(test)]
+#[path = "store_gate_tests.rs"]
+mod gate_tests;
 
 #[cfg(test)]
 mod checkpoint_tests {

@@ -142,6 +142,8 @@ docker run -d \
 | `DB_FTS_OPTIMIZE_INTERVAL_SEC` | 未设置 | 显式设置时改用固定间隔语义（秒）；`0` 关闭。默认不设置，按 `DB_FTS_OPTIMIZE_AT` 每日执行 |
 | `AUDIT_BATCH_SIZE` | `200` | 审计写批次行数 |
 | `AUDIT_QUEUE_CAPACITY` | `10000` | 审计写队列容量 |
+| `DB_MAX_INFLIGHT` | `32` | 同时在飞的审计库操作上限（全局闸门，含归档分片）。turso 的 IO 在轮询它的线程上同步执行，一条卡死的文件系统 IO 会钉住一个 tokio worker；该闸门让最坏情况下被钉住的 worker 数有上界，超出的操作快速失败而不是无限排队。正常峰值约 18–25，一般无需调整 |
+| `DB_GATE_TIMEOUT_MS` | `1000` | 等待上述闸门许可的上限（毫秒，1–60000）。超时后面板查询快速失败、审计记录计入 `db_write_dropped`，而不是让请求一直挂着 |
 | `AUDIT_FTS_PROMPT_BYTES` / `_TAIL_BYTES` / `_ANSWER_BYTES` | `512` | 检索索引每段截断字节；0 为全文（详见 `docs/WRITE_BATCHING.md`） |
 | `ENABLE_TEST_API` | `false` | 启用 `/internal/test/*`（仅测试环境） |
 | `RUST_LOG` | `info` | 日志级别 (`error`, `warn`, `info`, `debug`, `trace`) |

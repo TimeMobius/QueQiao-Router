@@ -145,6 +145,11 @@ Request
 
 - Tokio 运行时当前硬编码 `worker_threads(128)`（见 `src/main.rs`），在核心数较少的机器上
   线程数偏多，后续可考虑改为按 CPU 数或环境变量配置。
+- turso 的 async facade **不卸载 IO**：语句 future 的 pread/pwrite/fsync 在 poll 它的
+  tokio worker 上同步执行（`turso_core::io::unix`）。审计库落在网络文件系统上时，一次卡死的
+  IO 会钉住一个 worker 直到内核返回。定时维护任务已在 `db-maintenance` 独立线程上
+  （`src/db/maintenance.rs`），请求路径的读写由全局闸门（`src/db/gate.rs`）限制在
+  `DB_MAX_INFLIGHT`（默认 32）以内并快速失败；把全部 DB IO 搬到独立 runtime 仍是后续改动。
 - `check-api-auth` feature 通过 `include!` 引用仓库外的 `../Check_API/auth-lib`，
   独立克隆时不能启用该 feature。
 

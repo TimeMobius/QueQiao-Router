@@ -30,6 +30,7 @@ async fn metrics_endpoint(State(app_state): State<Arc<AppState>>) -> Response {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         crate::metrics::db_writer::update(&app_state.audit_writer.snapshot());
+        crate::metrics::db_gate::update(&crate::db::gate::global().snapshot());
         crate::metrics::config_health::update(&config_health);
         crate::metrics::backend_health::update(&config, &backend_health);
         prometheus::gather()

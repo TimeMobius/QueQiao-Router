@@ -1,6 +1,7 @@
 pub mod active_requests;
 pub mod backend_health;
 pub mod config_health;
+pub mod db_gate;
 pub mod db_writer;
 pub mod exporter;
 pub mod live;

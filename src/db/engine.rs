@@ -29,6 +29,14 @@ pub enum DbError {
     Shape(String),
     /// The reader pool was exhausted for longer than the configured timeout.
     PoolTimeout(Duration),
+    /// The global in-flight gate stayed saturated for longer than its timeout.
+    ///
+    /// 这是「拒绝服务保护」而不是故障：审计库/文件系统被压满时宁可让本次操作
+    /// 快速失败，也不让它无限排队并占住 tokio worker（见 `db::gate`）。
+    GateTimeout {
+        limit: usize,
+        timeout: Duration,
+    },
     /// The pool has been closed.
     Closed,
 }
@@ -39,6 +47,10 @@ impl fmt::Display for DbError {
             DbError::Driver(e) => write!(f, "{e}"),
             DbError::Shape(msg) => write!(f, "row shape error: {msg}"),
             DbError::PoolTimeout(d) => write!(f, "db reader pool timed out after {d:?}"),
+            DbError::GateTimeout { limit, timeout } => write!(
+                f,
+                "db gate saturated ({limit} in-flight operations); no permit within {timeout:?}"
+            ),
             DbError::Closed => write!(f, "db pool is closed"),
         }
     }
@@ -95,6 +107,7 @@ impl DbError {
                     | turso::Error::Interrupt(_)
                     | turso::Error::IoError(_, _)
             ) | DbError::PoolTimeout(_)
+                | DbError::GateTimeout { .. }
         )
     }
 

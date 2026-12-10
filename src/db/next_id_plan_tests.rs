@@ -52,7 +52,7 @@ async fn explain_opcodes(store: &AuditStore, sql: &str) -> Vec<String> {
 #[tokio::test]
 async fn non_empty_table_id_lookup_does_not_scan() {
     let (path, store) = open_store("nonempty").await;
-    let connection = store.write().await;
+    let connection = store.write().await.unwrap();
     connection
         .execute_batch(
             "INSERT INTO records (id, TimeMs, Model) VALUES
@@ -114,7 +114,7 @@ async fn empty_table_id_lookup_starts_at_one_without_scanning() {
 #[tokio::test]
 async fn expression_wrapped_max_id_is_the_regression_we_guard_against() {
     let (path, store) = open_store("regression").await;
-    let connection = store.write().await;
+    let connection = store.write().await.unwrap();
     connection
         .execute_batch("INSERT INTO records (id, TimeMs, Model) VALUES (1, 1000, 'a');")
         .await
