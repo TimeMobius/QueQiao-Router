@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike, Local, TimeZone};
-use once_cell::sync::OnceCell;
 use std::sync::Arc;
+use tokio::sync::OnceCell;
 use tracing::{info, warn};
 
 use crate::db::engine::{Db, DbError, OpenOptions as DbOpenOptions, Value};
@@ -159,7 +159,44 @@ const DDL: &[&str] = &[
 ];
 
 type RollupStore = (PathBuf, Arc<Db>);
-static STORE: OnceCell<RollupStore> = OnceCell::new();
+
+/// rollup 库的打开缓存：同一路径只初始化一次。
+///
+/// 用 tokio 的 `OnceCell` 而不是同步版本：首次打开要建库 + 跑 DDL + WAL
+/// checkpoint，面板突发时多个请求会同时初始化；同步 `OnceCell` 下每个请求
+/// 都会各开一次库（输的那份直接丢弃），既浪费又各自占住一个 worker。
+struct RollupCache {
+    cell: OnceCell<RollupStore>,
+}
+
+impl RollupCache {
+    const fn new() -> Self {
+        Self {
+            cell: OnceCell::const_new(),
+        }
+    }
+
+    /// 取得（必要时初始化）rollup 库句柄。初始化走全局闸门。
+    pub(crate) async fn open(&self, audit_path: &Path) -> Result<Arc<Db>, DbError> {
+        let path = rollup_path(audit_path);
+        let (cached_path, db) = self
+            .cell
+            .get_or_try_init(|| async {
+                let _permit = crate::db::gate::acquire().await?;
+                open_rollup_db(&path).await
+            })
+            .await?;
+        if cached_path == &path {
+            return Ok(db.clone());
+        }
+        // 路径不同（正常不会发生：调用方都传 active 库路径）：一次性打开，
+        // 不覆盖已缓存的句柄。
+        let _permit = crate::db::gate::acquire().await?;
+        open_rollup_db(&path).await.map(|(_, db)| db)
+    }
+}
+
+static STORE: RollupCache = RollupCache::new();
 
 /// 可加合的计数结构，语义与 `analysis_api::sql` 中的聚合完全一致。
 #[derive(Debug, Default, Clone, Copy)]
@@ -296,13 +333,12 @@ pub(crate) fn local_day_label(day_ms: i64, month: bool) -> Option<String> {
 }
 
 async fn open_store(audit_path: &Path) -> Result<Arc<Db>, DbError> {
-    let path = rollup_path(audit_path);
-    if let Some((cached_path, db)) = STORE.get() {
-        if cached_path == &path {
-            return Ok(db.clone());
-        }
-    }
-    let db = Db::open(&path, DbOpenOptions::default()).await?;
+    STORE.open(audit_path).await
+}
+
+/// 真正的打开 + 建表 + 迁移到当前 schema 版本（只由 [`RollupCache`] 调用）。
+async fn open_rollup_db(path: &Path) -> Result<RollupStore, DbError> {
+    let db = Db::open(path, DbOpenOptions::default()).await?;
     let conn = db.connect()?;
     for ddl in DDL {
         conn.execute_batch(ddl).await?;
@@ -324,9 +360,7 @@ async fn open_store(audit_path: &Path) -> Result<Arc<Db>, DbError> {
     {
         tracing::debug!(%error, "rollup open checkpoint skipped");
     }
-    let db = Arc::new(db);
-    let _ = STORE.set((path, db.clone()));
-    Ok(db)
+    Ok((path.to_path_buf(), Arc::new(db)))
 }
 
 /// 文件指纹（大小 + mtime）。在 `spawn_blocking` 中调用：归档在 NFS 上时

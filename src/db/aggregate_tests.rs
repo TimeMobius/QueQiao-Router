@@ -709,3 +709,29 @@ async fn incremental_rounds_do_not_duplicate_dimension_rows() {
         .unwrap();
     assert_eq!(agg[0].get_i64(0).unwrap(), 15);
 }
+
+/// 并发首次打开 rollup 库只能初始化一次：否则面板突发会各开一份、各钉一个 worker。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_rollup_open_initialises_once() {
+    let dir = temp_dir("rollup-open-once");
+    let active = dir.join("record.db");
+    let cache = Arc::new(RollupCache::new());
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let cache = cache.clone();
+        let active = active.clone();
+        tasks.push(tokio::spawn(async move { cache.open(&active).await }));
+    }
+
+    let mut dbs = Vec::new();
+    for task in tasks {
+        dbs.push(task.await.unwrap().unwrap());
+    }
+    assert!(
+        dbs[1..].iter().all(|db| Arc::ptr_eq(&dbs[0], db)),
+        "concurrent opens returned different handles"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
