@@ -140,10 +140,29 @@ fn main() {
         // 排他锁。多副本部署时只有拿到锁的那台能落审计，其余节点按
         // `AUDIT_DB_STANDBY=1` 进入 standby：不退出、照常对外服务，审计记录
         // 丢弃，后台持续重试并自动接管（见 `db::standby`）。
+        // 抢锁失败的「为什么」要一路带到 `/health`：standby 循环要过一个
+        // `AUDIT_DB_RETRY_SEC` 才会发布状态，这中间的窗口不能是盲区。
+        let mut audit_startup_failure: Option<(
+            db::standby::LockOwner,
+            db::standby::AuditReason,
+            String,
+        )> = None;
         let db = match init_db().await {
             Ok(db) => Some(db),
             Err(error) if audit_standby_enabled() => {
-                if error.is_lock_contention() {
+                let lock_contention = error.is_lock_contention();
+                let (lock, reason) = if lock_contention {
+                    (
+                        db::standby::LockOwner::AnotherProcess,
+                        db::standby::AuditReason::LockHeld,
+                    )
+                } else {
+                    (
+                        db::standby::LockOwner::Unknown,
+                        db::standby::AuditReason::InitFailed,
+                    )
+                };
+                if lock_contention {
                     tracing::warn!(
                         %error,
                         "audit database is held by another instance; starting in standby mode"
@@ -158,6 +177,7 @@ fn main() {
                     );
                     println!("Audit database unavailable: serving in standby mode.");
                 }
+                audit_startup_failure = Some((lock, reason, error.to_string()));
                 None
             }
             Err(error) => panic!("Failed to initialize audit database: {error}"),
@@ -177,6 +197,12 @@ fn main() {
             audit_writer,
         ));
         println!("Application state constructed.");
+
+        if let Some((lock, reason, message)) = audit_startup_failure {
+            app_state
+                .note_audit_unavailable(lock, reason, 1, Some(message))
+                .await;
+        }
 
         init_rotation_state(&app_state).await;
 

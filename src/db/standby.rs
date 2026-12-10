@@ -41,6 +41,93 @@ pub fn retry_interval() -> Duration {
     Duration::from_secs(seconds)
 }
 
+/// 本进程与审计库**文件锁**的关系。
+///
+/// turso 的文件锁只会在 `open` 失败时回一句 `"File is locked by another
+/// process"`，拿不到持有者的 PID / 主机名，因此这里只能表达「有没有冲突」，
+/// 不能表达「锁在谁手里」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockOwner {
+    /// 本进程持有库文件锁（active）。
+    ThisProcess,
+    /// 另一个进程持有：`init_db` 返回 lock contention（见 `DbError::is_lock_contention`）。
+    AnotherProcess,
+    /// 判断不了：库文件缺失、schema 过新、损坏、权限……
+    Unknown,
+}
+
+impl LockOwner {
+    /// Stable label for `/health` and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisProcess => "this_process",
+            Self::AnotherProcess => "another_process",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 当前不处于 `attached` 的原因。
+///
+/// 区分它是有意义的：`lock_held` / `file_missing` 会自愈，`init_failed` /
+/// `rotation_failed` 必须人动手——以前 `/health` 只有一个 `standby`，两种
+/// 情况长得一模一样。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditReason {
+    /// 另一个进程持锁，等它退出就会自愈。
+    LockHeld,
+    /// 库文件暂时不存在（轮转窗口 / 挂载未就绪），等几轮再建。
+    FileMissing,
+    /// 打开失败且不是锁冲突（schema 过新 / 损坏 / 权限）。
+    InitFailed,
+    /// 曾经挂载成功，轮转 `seal` 之后没能 `resume` 回来。
+    RotationFailed,
+}
+
+impl AuditReason {
+    /// Stable label for `/health` and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LockHeld => "lock_held",
+            Self::FileMissing => "file_missing",
+            Self::InitFailed => "init_failed",
+            Self::RotationFailed => "rotation_failed",
+        }
+    }
+}
+
+/// 供 `/health` 读取的审计库状态快照。
+///
+/// 只记录「为什么不在写」，`attached` / `broken` 由读取方结合
+/// `AppState::audit_attached()` 与 `AuditWriter::holds_store()` 推导，
+/// 因此不会出现「状态字段忘了更新」的漂移。
+#[derive(Debug, Clone)]
+pub struct AuditStatus {
+    pub lock: LockOwner,
+    pub reason: Option<AuditReason>,
+    /// 自上次可用以来（或自启动以来）的重试次数。
+    pub attempts: u64,
+    /// 后台重试间隔（`AUDIT_DB_RETRY_SEC`）。
+    pub retry_seconds: u64,
+    /// 进入「不可用」的时刻；`attached` 时为 `None`。
+    pub since: Option<std::time::Instant>,
+    /// 最后一次失败原因（原样来自 turso，可能带库文件路径）。
+    pub last_error: Option<String>,
+}
+
+impl Default for AuditStatus {
+    fn default() -> Self {
+        Self {
+            lock: LockOwner::Unknown,
+            reason: None,
+            attempts: 0,
+            retry_seconds: retry_interval().as_secs(),
+            since: None,
+            last_error: None,
+        }
+    }
+}
+
 /// 后台等待并接管审计库；返回的句柄可用于观察（测试/诊断）。
 pub fn spawn_attach(app_state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     let interval = retry_interval();
@@ -58,6 +145,16 @@ pub fn spawn_attach(app_state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
                 .unwrap_or(true);
             if !exists {
                 missing_rounds += 1;
+                // 文件缺失也是「不在写审计」，必须让 `/health` 看见而不是只在
+                // debug 日志里；挂载没就绪时这是最快能看到的信号。
+                app_state
+                    .note_audit_unavailable(
+                        LockOwner::Unknown,
+                        AuditReason::FileMissing,
+                        attempts,
+                        None,
+                    )
+                    .await;
                 if missing_rounds < MISSING_FILE_TOLERANCE {
                     debug!(
                         missing_rounds,
@@ -69,7 +166,15 @@ pub fn spawn_attach(app_state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
                 missing_rounds = 0;
             }
 
-            match crate::db::init_db().await {
+            // 打开库是最贵的 IO（NFS 上建库/建连可能几十秒）：与查询共用同一个
+            // 全局名额。拿不到名额只是「稍后再来」，不改变 standby 的健康语义。
+            let opened = async {
+                let _permit = crate::db::gate::acquire().await?;
+                crate::db::init_db().await
+            }
+            .await;
+
+            match opened {
                 Ok(store) => match attach(&app_state, store).await {
                     Ok(()) => {
                         info!(
@@ -83,10 +188,42 @@ pub fn spawn_attach(app_state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
                             %error,
                             "audit database opened but could not be attached; retrying"
                         );
+                        app_state
+                            .note_audit_unavailable(
+                                LockOwner::Unknown,
+                                AuditReason::InitFailed,
+                                attempts,
+                                Some(error.to_string()),
+                            )
+                            .await;
                     }
                 },
+                Err(error) if error.is_transient() => {
+                    debug!(
+                        attempts,
+                        %error,
+                        "audit database open deferred (transient); retrying later"
+                    );
+                }
                 Err(error) => {
-                    if error.is_lock_contention() {
+                    let lock_contention = error.is_lock_contention();
+                    app_state
+                        .note_audit_unavailable(
+                            if lock_contention {
+                                LockOwner::AnotherProcess
+                            } else {
+                                LockOwner::Unknown
+                            },
+                            if lock_contention {
+                                AuditReason::LockHeld
+                            } else {
+                                AuditReason::InitFailed
+                            },
+                            attempts,
+                            Some(error.to_string()),
+                        )
+                        .await;
+                    if lock_contention {
                         if attempts == 1 || attempts.is_multiple_of(LOG_EVERY) {
                             info!(
                                 attempts,
@@ -124,6 +261,8 @@ async fn attach(
 ) -> Result<(), crate::db::engine::DbError> {
     app_state.audit_writer.resume(store.clone()).await?;
     *app_state.db.write().await = Some(store.clone());
+    // 写队列已持有新库、`AppState` 也已挂载：此刻起 `/health` 应当报 attached。
+    app_state.note_audit_attached().await;
 
     // 接管瞬间补齐轮转状态：上一个 active 可能在月初切换时宕机，
     // 本节点必须知道当前数据月份，否则跨月轮转会被推迟。

@@ -122,7 +122,10 @@ docker run -d \
 > 同一时刻只有一个进程能写。多台机器共享同一个 `RECD_PATH` 时，只有一台应该落审计，其余节点设置
 > `AUDIT_DB_STANDBY=1`：它们照常启动并对外服务（路由请求不依赖审计库），只是把审计记录丢弃并计入
 > `dropped`，同时后台每 `AUDIT_DB_RETRY_SEC` 秒重试一次，等持有者退出后自动接管（文件锁本身就是选主，
-> 不需要把 VIP 状态告诉网关）。`/health` 的 `audit` 字段会显示 `attached` / `standby`。
+> 不需要把 VIP 状态告诉网关）。`/health` 的 `audit` 字段是结构化对象：`state` 为
+> `attached` / `standby` / `broken`，`lock` 表示本进程与库文件锁的关系
+> （`this_process` / `another_process` / `unknown`），`reason` 区分「等锁」与「库本身坏了」——
+> 前者会自愈，后者要人处理。详见[健康检查](#-健康检查)。
 > Kubernetes 下「keepalived notify 起停 Pod」的完整实施（每节点一个 Deployment、脚本、RBAC、
 > 时序与排障）见 [《高可用部署：keepalived 起停 + Kubernetes Pod》](docs/HIGH_AVAILABILITY.md)。
 
@@ -413,6 +416,33 @@ openai_clients:
 - **运行中**配置失效时，内存里的旧配置继续服务（请求不受影响），`/health` 立刻降级；每 30s 重试一次，恢复后自动回到 `200` 并记录 `config file recovered`。
 - **启动期**配置不可用直接 panic 退出（不 bind 端口），因此此时 `/health` 是连接被拒（`000`）而非 503——带着空配置启动只会把错误推迟到第一个请求。
 - 相同的失败原因只记录一条 `WARN`（`config file is unusable (...)`），后续重复尝试降到 `debug`，避免 30s 轮询刷屏；失败次数累计在 `config_failures` / `gpt_api_config_load_failures_total` 中。
+
+`audit` 字段回答「这台节点现在到底有没有在写审计」，**只进 body、不影响状态码**：
+
+```json
+"audit": {
+  "state": "standby",
+  "lock": "another_process",
+  "reason": "lock_held",
+  "attempts": 42,
+  "retry_seconds": 5,
+  "for_seconds": 210,
+  "writer_attached": false,
+  "last_error": "Locking error: Failed locking file '/app/logs/record.db'. File is locked by another process"
+}
+```
+
+| 字段 | 取值 | 含义 |
+| :--- | :--- | :--- |
+| `state` | `attached` / `standby` / `broken` | 本进程在写审计 / 没挂上库 / 曾挂上后失联（轮转 `seal` 后没能 `resume`） |
+| `lock` | `this_process` / `another_process` / `unknown` | 与库**文件锁**的关系。turso 只回一句 `File is locked by another process`，拿不到持锁者的 PID / 主机 |
+| `reason` | `lock_held` / `file_missing` / `init_failed` / `rotation_failed` | 前两个会自愈；后两个必须人动手 |
+| `attempts` / `retry_seconds` | 数字 | 已重试多少次、下次几秒后 |
+| `for_seconds` | 数字 | 已经不可用多久了（`attached` 时省略） |
+| `writer_attached` | 布尔 | 写队列是否真的持有库；`state=broken` 时为 `false` |
+| `last_error` | 字符串 | 最后一次失败原因（原样来自 turso，可能带库文件路径） |
+
+`standby` 是正常的冷备形态，`broken` 需要人处理——两者都不该触发重启或摘流，所以状态码仍只由配置文件决定。
 
 配置健康同时暴露为 Prometheus 指标（`/metrics`）：
 

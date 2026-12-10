@@ -233,8 +233,13 @@ USING fts (SearchText) WITH (tokenizer = 'ngram');
   后锁被内核释放，任意一台 standby 的下一次重试成功即完成接管；
 - 接管时依次执行 `writer.resume()`（重算 `next_id`）→ 挂载 `AppState` →
   `init_rotation_state()` → 后台预热派生汇总，因此跨月轮转不会因为切换而错月；
-- `/health` 的 `audit` 字段为 `attached` / `standby`；记录查询、分析、指标等审计类
-  接口在 standby 上返回 **503**（`audit_db_unavailable`），而不是把空库当成「没有数据」。
+- `/health` 的 `audit` 是结构化对象：`state`（`attached` / `standby` / `broken`）、
+  `lock`（与库文件锁的关系：`this_process` / `another_process` / `unknown`）、
+  `reason`（`lock_held` / `file_missing` / `init_failed` / `rotation_failed`），
+  以及 `attempts` / `retry_seconds` / `for_seconds` / `writer_attached` / `last_error`；
+  `broken` 表示库仍挂在 `AppState` 上但写队列已经丢了 store（轮转失败），此时审计只丢不写；
+  记录查询、分析、指标等审计类接口在非 `attached` 状态下返回 **503**
+  （`audit_db_unavailable`），而不是把空库当成「没有数据」。
 
 注意：
 

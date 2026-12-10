@@ -474,7 +474,8 @@ done
 
 # 3) 通过 VIP 访问
 curl -s http://10.0.0.100:8000/health
-# {"status":"ok","config":"ok","audit":"attached",...}
+# {"status":"ok","config":"ok","audit":{"state":"attached","lock":"this_process",
+#  "retry_seconds":5,"writer_attached":true},...}
 
 # 4) 审计库在共享盘
 POD=$(kubectl -n $NS get pod -o name | head -1)
@@ -504,7 +505,9 @@ kubectl -n $NS logs -f -l app=qq-gw | grep -E "standby|promoted"
 | 两台同时有 Pod | keepalived 抖动 / 手工 scale 过 | 文件锁保证只有一个写者；把非 VIP 节点的 Deployment 归零 |
 | Pod 起不来（ImagePullBackOff） | 节点没预拉镜像 / 密码错误 | 预拉或修 registry；此时 VIP 不会漂，需人工介入 |
 | 日志 `passthrough mode` | 配置缺 `check_config:` | 补全配置后重启 Pod |
-| Pod `audit:"standby"` 长时间不变 | 旧 Pod 还没退干净 / NFS 卡住 | 看旧 Pod 状态与 `SHUTDOWN_DEADLINE_SECS`；必要时 `kubectl delete pod --force` |
+| `audit.state` 长时间 `standby` + `reason:"lock_held"` | 旧 Pod 还没退干净 / NFS 卡住 | 看 `audit.for_seconds`、旧 Pod 状态与 `SHUTDOWN_DEADLINE_SECS`；必要时 `kubectl delete pod --force` |
+| `audit.state` 长期 `standby` + `reason:"init_failed"` | 库损坏 / schema 比二进制新 / 权限不对，等锁不会好 | 看 `audit.last_error`；这是**不会自愈**的，要修库或换镜像 |
+| `audit.state` = `broken` | 轮转后没能接回新库（`writer_attached:false`），审计只丢不写 | 看 `audit.last_error` 与 `logs/` 下 `record_*.db`；修好后重启 Pod 重新走轮转 |
 | 审计接口 503 | 直连了 BACKUP 节点（那里其实没 Pod） | 只通过 VIP 访问 |
 | 切换后 VIP 在但连不上 | 新 Pod 还在启动 | `kubectl get pods -w`；正常 2~4s |
 

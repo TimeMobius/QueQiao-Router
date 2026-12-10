@@ -142,6 +142,10 @@ pub struct AuditWriter {
     /// rename/reopen window records have to keep queueing (they are flushed by
     /// the following `resume`), not be dropped.
     attached: Arc<std::sync::atomic::AtomicBool>,
+    /// 写队列此刻是否**真的持有** store。与 `attached` 是两件事：`seal` 会把它
+    /// 置 `false`，`resume` 成功再置 `true`。`/health` 靠它区分「attached」和
+    /// 「seal 之后没能接回新库」（后者审计只丢不写，但入队仍会排队）。
+    has_store: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AuditWriter {
@@ -194,6 +198,8 @@ impl AuditWriter {
         let task_stats = stats.clone();
         let task_cfg = cfg.clone();
         let attached = Arc::new(std::sync::atomic::AtomicBool::new(store.is_some()));
+        let has_store = Arc::new(std::sync::atomic::AtomicBool::new(store.is_some()));
+        let task_has_store = has_store.clone();
         let handle = tokio::spawn(run(
             store,
             next_id_value,
@@ -201,6 +207,7 @@ impl AuditWriter {
             ctrl_rx,
             task_stats,
             task_cfg,
+            task_has_store,
         ));
         Arc::new(Self {
             data_tx,
@@ -209,11 +216,21 @@ impl AuditWriter {
             handle: Mutex::new(Some(handle)),
             cfg,
             attached,
+            has_store,
         })
     }
 
     pub fn config(&self) -> &WriterConfig {
         &self.cfg
+    }
+
+    /// 写队列此刻是否真的持有 store。
+    ///
+    /// `false` 有两种情况：本节点仍是 standby，或者 `seal` 之后还没 `resume`
+    /// 成功——后者正是轮转失败留在现场的状态，`/health` 靠它报 `broken` 而不是
+    /// 相信 `AppState::db`（那里仍指向被 rename 到归档路径的 inode）。
+    pub fn holds_store(&self) -> bool {
+        self.has_store.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> WriterSnapshot {
@@ -342,6 +359,7 @@ async fn run(
     mut ctrl_rx: mpsc::Receiver<WriterCmd>,
     stats: Arc<WriterStats>,
     cfg: WriterConfig,
+    has_store: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut batch: Vec<AuditItem> = Vec::with_capacity(cfg.batch_size);
     let mut batch_start: Option<Instant> = None;
@@ -353,6 +371,7 @@ async fn run(
                     Ok(id) => {
                         store = Some(new_store);
                         next_id_value = id;
+                        has_store.store(true, Ordering::Relaxed);
                         let _ = ack.send(Ok(()));
                     }
                     Err(error) => {
@@ -446,6 +465,7 @@ async fn run(
                         batch_start = None;
                         if result.is_ok() {
                             store = None;
+                            has_store.store(false, Ordering::Relaxed);
                         }
                         let _ = ack.send(result);
                     }
@@ -454,6 +474,7 @@ async fn run(
                             Ok(id) => {
                                 store = Some(new_store);
                                 next_id_value = id;
+                                has_store.store(true, Ordering::Relaxed);
                                 let _ = ack.send(Ok(()));
                             }
                             Err(error) => { let _ = ack.send(Err(error)); }
@@ -958,5 +979,36 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    }
+
+    /// 轮转 `seal` 之后写队列不再持有库：`holds_store()` 必须翻掉，否则
+    /// 「seal 了但没 resume」的节点（轮转失败的现场）会被 `/health` 报成
+    /// attached。注意入队仍然要能排队——重命名的窗口里记录由 `resume` 后的
+    /// flush 落库（见 `seal_blocks_data_and_resume_continues_ids`）。
+    #[tokio::test]
+    async fn seal_clears_has_store_until_resume() {
+        let path = temp_path("seal-flag");
+        let store = AuditStore::open(&path, false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let writer = AuditWriter::start(store.clone(), WriterConfig::default())
+            .await
+            .unwrap();
+        assert!(writer.holds_store());
+
+        writer.seal().await.unwrap();
+        assert!(
+            !writer.holds_store(),
+            "a sealed writer must not claim to hold a store"
+        );
+
+        writer.resume(store.clone()).await.unwrap();
+        assert!(writer.holds_store());
+
+        writer.shutdown().await;
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

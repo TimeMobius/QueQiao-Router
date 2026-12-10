@@ -167,7 +167,19 @@ async fn rotate_locked(app_state: &Arc<AppState>, seal_yyyymm: i32) {
                         .store(next_month_boundary_ms(now_month), Ordering::Release);
                     info!("Audit database re-initialized successfully.");
                 }
-                Err(e) => error!("Failed to resume audit writer after rotation: {e}"),
+                Err(e) => {
+                    error!("Failed to resume audit writer after rotation: {e}");
+                    // 新库已挂到 `AppState`，但写队列没接上：从此刻起审计全是
+                    // dropped，且 standby 循环只在启动时拉起，不会自愈。
+                    app_state
+                        .note_audit_unavailable(
+                            super::standby::LockOwner::ThisProcess,
+                            super::standby::AuditReason::RotationFailed,
+                            0,
+                            Some(e.to_string()),
+                        )
+                        .await;
+                }
             }
         }
         Err(e) => {
@@ -175,6 +187,17 @@ async fn rotate_locked(app_state: &Arc<AppState>, seal_yyyymm: i32) {
                 "Failed to re-initialize audit database after rotation: {}",
                 e
             );
+            // 旧库已被 rename 到归档路径、写队列已 seal、新库又没建起来：
+            // 这个节点从此不再落审计。`AppState.db` 仍指向归档 inode，
+            // 所以必须靠这条状态让 `/health` 报 broken 而不是 attached。
+            app_state
+                .note_audit_unavailable(
+                    super::standby::LockOwner::ThisProcess,
+                    super::standby::AuditReason::RotationFailed,
+                    0,
+                    Some(e.to_string()),
+                )
+                .await;
         }
     }
 }
