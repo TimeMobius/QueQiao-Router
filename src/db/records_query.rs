@@ -534,6 +534,19 @@ pub(crate) async fn query_records_multi(
     archives: &[ShardInput],
     params: &ListParams,
 ) -> Result<(Vec<JsonValue>, Option<String>, i64, bool), DbError> {
+    query_records_multi_opts(active, archives, params, true).await
+}
+
+/// 与 [`query_records_multi`] 相同，但可跳过每分片的总数统计。
+///
+/// 导出接口按游标整段遍历、不使用 `total`，而每页都要对每个分片跑一次
+/// `COUNT(*)`（冷归档上是索引扫描）；跳过后可显著降低翻页开销。
+pub(crate) async fn query_records_multi_opts(
+    active: &Arc<AuditStore>,
+    archives: &[ShardInput],
+    params: &ListParams,
+    with_total: bool,
+) -> Result<(Vec<JsonValue>, Option<String>, i64, bool), DbError> {
     let (where_sql, base_binds) = build_filters(params);
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
     let cursor = params.cursor.as_deref().and_then(parse_cursor);
@@ -545,16 +558,20 @@ pub(crate) async fn query_records_multi(
     });
     all_shards.extend(archives.iter().cloned());
 
-    let count_sql = format!("SELECT COUNT(*) FROM (SELECT 1 FROM records{where_sql} LIMIT ?)");
-    let mut total_sum: i64 = 0;
-    for shard in &all_shards {
-        let mut count_binds = base_binds.clone();
-        count_binds.push(Value::Integer(COUNT_CAP));
-        let row = shard.store.query_one(&count_sql, count_binds).await?;
-        total_sum = total_sum.saturating_add(row.map(|r| r.get_i64(0).unwrap_or(0)).unwrap_or(0));
-    }
-    let total = total_sum.min(COUNT_CAP);
-    let total_exact = total_sum < COUNT_CAP;
+    let (total, total_exact) = if with_total {
+        let count_sql = format!("SELECT COUNT(*) FROM (SELECT 1 FROM records{where_sql} LIMIT ?)");
+        let mut total_sum: i64 = 0;
+        for shard in &all_shards {
+            let mut count_binds = base_binds.clone();
+            count_binds.push(Value::Integer(COUNT_CAP));
+            let row = shard.store.query_one(&count_sql, count_binds).await?;
+            total_sum =
+                total_sum.saturating_add(row.map(|r| r.get_i64(0).unwrap_or(0)).unwrap_or(0));
+        }
+        (total_sum.min(COUNT_CAP), total_sum < COUNT_CAP)
+    } else {
+        (0, false)
+    };
 
     let shard_futures = all_shards.iter().map(|shard| {
         query_shard(
@@ -1135,3 +1152,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[cfg(test)]
+#[path = "records_query_walk_tests.rs"]
+mod walk_tests;

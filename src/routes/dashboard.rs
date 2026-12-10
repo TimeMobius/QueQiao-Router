@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::handlers::{
-    analysis_api, error_log_api, metrics_api, records_api, session_timeline_api,
+    analysis_api, error_log_api, export_api, metrics_api, records_api, session_timeline_api,
 };
 use crate::state::app_state::AppState;
 
@@ -29,6 +29,7 @@ pub fn dashboard_router() -> Router<Arc<AppState>> {
         .route("/api/live", get(live_snapshot))
         .route("/api/records", get(records_api::list_records))
         .route("/api/records/facets", get(records_api::record_facets))
+        .route("/api/records/export", get(export_api::export_records))
         .route(
             "/api/session-timeline",
             get(session_timeline_api::session_timeline),

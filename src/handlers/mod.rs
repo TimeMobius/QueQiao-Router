@@ -3,6 +3,7 @@ pub mod anthropic_stream_handler;
 pub mod audio_handler;
 pub mod common_handler;
 pub mod error_log_api;
+pub mod export_api;
 pub mod extractors;
 pub mod log_utils;
 pub mod message_utils;
