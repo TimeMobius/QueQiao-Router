@@ -12,7 +12,8 @@
 | [API_ANALYSIS.md](./API_ANALYSIS.md) | 日志聚合分析接口（`/dashboard/api/analysis*`） |
 | [DATABASE_SCHEMA.md](./DATABASE_SCHEMA.md) | Turso v8 审计库：表结构、单列 ngram FTS、月度轮转与归档分片 |
 | [WRITE_BATCHING.md](./WRITE_BATCHING.md) | 审计写入批量化、吞吐数据、FTS 截断与维护参数 |
-| [HIGH_AVAILABILITY.md](./HIGH_AVAILABILITY.md) | 高可用部署：keepalived notify 起停 + Kubernetes Pod（冷备、共享审计库） |
+| [HIGH_AVAILABILITY.md](./HIGH_AVAILABILITY.md) | 高可用部署（冷备）：keepalived notify 起停 + Kubernetes Pod |
+| [HIGH_AVAILABILITY_ALWAYS_ON.md](./HIGH_AVAILABILITY_ALWAYS_ON.md) | 高可用部署（常驻热备）：三副本 + VIP 跟随审计库写者（DaemonSet & 权重脚本） |
 
 ## 约定
 

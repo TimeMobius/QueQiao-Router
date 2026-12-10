@@ -123,11 +123,13 @@ docker run -d \
 > `AUDIT_DB_STANDBY=1`：它们照常启动并对外服务（路由请求不依赖审计库），只是把审计记录丢弃并计入
 > `dropped`，同时后台每 `AUDIT_DB_RETRY_SEC` 秒重试一次，等持有者退出后自动接管（文件锁本身就是选主，
 > 不需要把 VIP 状态告诉网关）。`/health` 的 `audit` 字段是结构化对象：`state` 为
-> `attached` / `standby` / `broken`，`lock` 表示本进程与库文件锁的关系
-> （`this_process` / `another_process` / `unknown`），`reason` 区分「等锁」与「库本身坏了」——
-> 前者会自愈，后者要人处理。详见[健康检查](#-健康检查)。
-> Kubernetes 下「keepalived notify 起停 Pod」的完整实施（每节点一个 Deployment、脚本、RBAC、
-> 时序与排障）见 [《高可用部署：keepalived 起停 + Kubernetes Pod》](docs/HIGH_AVAILABILITY.md)。
+> `attached` / `standby` / `rotating` / `broken`，`lock` 表示本进程与库文件锁的关系
+> （`this_process` / `another_process` / `unknown`），`reason` 区分「等锁」「计划内轮转」与
+> 「库本身坏了」——前两者会自愈，`broken` / `init_failed` 要人处理。详见[健康检查](#-健康检查)。
+>
+> Kubernetes 下两种部署形态（二选一）：
+> [三副本常驻 + VIP 跟随写者](docs/HIGH_AVAILABILITY_ALWAYS_ON.md)（切换 2~4s，不依赖控制面）/
+> [keepalived notify 起停 Pod](docs/HIGH_AVAILABILITY.md)（冷备，切换 5~8s）。
 
 ---
 

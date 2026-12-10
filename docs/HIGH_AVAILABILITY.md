@@ -3,6 +3,9 @@
 沿用之前确定的模型——**keepalived 决定谁持有 VIP，notify 脚本负责起停「服务」**。
 在裸机上「服务」是 systemd 单元；在 k8s 里「服务」就是这个节点上的那个 Pod。
 
+> 另一种形态是**三副本常驻 + VIP 跟随审计库写者**（切换 2~4s，不依赖 kubectl/API Server），
+> 见 [《高可用部署（三副本常驻）》](./HIGH_AVAILABILITY_ALWAYS_ON.md)。
+
 本文只讲实施：三个 Deployment（一节点一个）默认 0 副本，MASTER 节点的 notify 把它拉到 1，
 BACKUP 节点拉回 0。备用机是**冷备**——没有 Pod 常驻，不存在「两台同时写审计」，
 也不存在「谁写审计 / 谁接流量」错位。
