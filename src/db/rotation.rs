@@ -106,6 +106,11 @@ async fn rotate_locked(app_state: &Arc<AppState>, seal_yyyymm: i32) {
         return;
     }
 
+    // 从这里到函数返回都算「计划内轮转」：`/health` 报 `rotating`，而不是把
+    // `seal` 之后那一小段没有 store 的窗口误报成 `broken`。guard 在 `Drop` 时
+    // 清除，任何一条提前返回（归档同名检查、seal/rename 失败）都不会把它留住。
+    let _rotating = app_state.begin_rotation();
+
     let archive_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
     let mut archive_path = archive_dir.join(format!("record_{:06}.db", seal_yyyymm));
 
@@ -168,6 +173,8 @@ async fn rotate_locked(app_state: &Arc<AppState>, seal_yyyymm: i32) {
                     app_state
                         .next_month_boundary_ms
                         .store(next_month_boundary_ms(now_month), Ordering::Release);
+                    // 轮转成功：清掉可能残留的失败标记，`/health` 立即回到 attached。
+                    app_state.note_audit_attached().await;
                     info!("Audit database re-initialized successfully.");
                 }
                 Err(e) => {

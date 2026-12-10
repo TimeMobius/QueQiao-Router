@@ -6,6 +6,7 @@ use axum::{
 };
 use serde::Serialize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::config::config_manager::ConfigHealth;
 use crate::db::standby::{AuditReason, AuditStatus};
@@ -33,21 +34,24 @@ pub struct HealthResponse {
 
 /// 审计库在 `/health` 里的完整表述。
 ///
-/// `state` 由两个**事实**推导——`AppState` 是否挂着库、写队列是否真的持有库
-/// ——而不是单独存一个字段。轮转 `seal` 之后没能 `resume` 回来时，`AppState.db`
-/// 仍指向已被 rename 到归档路径的 inode（`Some`），只有 writer 知道真相；把
-/// 两者合起来看才能报出 `broken`，否则会继续假装 `attached`。
+/// `state` 由三个**事实**推导——`AppState` 是否挂着库、写队列是否真的持有库、
+/// 是否处于计划内轮转窗口——而不是单独存一个字段。轮转 `seal` 之后没能
+/// `resume` 回来时，`AppState.db` 仍指向已被 rename 到归档路径的 inode
+/// （`Some`），只有 writer 知道真相；把两者合起来看才能报出 `broken`，否则会
+/// 继续假装 `attached`。而正常轮转里也有同样一小段「没有 store」的窗口，
+/// 所以必须由 `rotating` 先挡在前面，否则月度轮转会短暂误报 `broken`。
 #[derive(Debug, Serialize)]
 pub struct AuditHealth {
-    /// `attached`：本进程持锁且在写；`standby`：等锁或等修库；
-    /// `broken`：曾经挂载过，现在写队列已经丢了库（典型是轮转失败）。
+    /// `attached`：本进程持锁且在写；`standby`：等锁或等修库；`rotating`：
+    /// 正在做计划内月度轮转（正常，秒级）；`broken`：曾经挂载过，现在写队列
+    /// 已经丢了库且不在轮转（典型是轮转失败）。
     state: &'static str,
     /// 本进程与库**文件锁**的关系：`this_process` / `another_process` /
     /// `unknown`。turso 只回一句 "File is locked by another process"，拿不到
     /// 持锁者的 PID / 主机名，所以这里只能表达「有没有冲突」。
     lock: &'static str,
-    /// 不在 `attached` 时的原因：`lock_held` / `file_missing` / `init_failed` /
-    /// `rotation_failed`。前两个会自愈，后两个必须人动手。
+    /// 不在 `attached` / `rotating` 时的原因：`lock_held` / `file_missing` /
+    /// `init_failed` / `rotation_failed`。前两个会自愈，后两个必须人动手。
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
     /// 后台重试次数（自上次可用以来）。
@@ -55,7 +59,8 @@ pub struct AuditHealth {
     attempts: u64,
     /// 后台重试间隔（`AUDIT_DB_RETRY_SEC`）。
     retry_seconds: u64,
-    /// 已经不可用多久了（秒）；`attached` 时省略。
+    /// 当前状态已持续多久（秒）；`attached` 时省略。`rotating` 时是「轮转已经
+    /// 跑了多久」，一眼能看出是不是卡住了。
     #[serde(skip_serializing_if = "Option::is_none")]
     for_seconds: Option<u64>,
     /// 写队列当前是否持有库（轮转 seal 之后、resume 之前为 `false`）。
@@ -77,34 +82,46 @@ fn is_zero(value: &u64) -> bool {
 /// working), but `/health` reports 503 so container health checks and
 /// dashboards see the problem.
 ///
-/// 审计库的状态只进 body、不改状态码：`standby` 是正常的冷备形态，
-/// `broken` 需要人处理，两者都不该触发重启或摘流。
+/// 审计库的状态只进 body、不改状态码：`standby` 是正常的冷备形态，`rotating`
+/// 是计划内的月度轮转，`broken` 才需要人处理——三者都不该触发重启或摘流。
 pub async fn health_check(State(app_state): State<Arc<AppState>>) -> Response {
     let health = app_state.config_manager.health().await;
     let audit = audit_health(
         app_state.audit_attached().await,
         app_state.audit_writer.holds_store(),
+        app_state.rotation_elapsed(),
         &app_state.audit_status_snapshot().await,
     );
     health_response(&health, audit)
 }
 
-/// 把「库是否挂载」「写队列是否持有库」「standby 快照」三个输入映射成响应。
-fn audit_health(db_attached: bool, writer_attached: bool, status: &AuditStatus) -> AuditHealth {
-    let state = match (db_attached, writer_attached) {
-        (false, _) => "standby",
-        (true, false) => "broken",
-        (true, true) => "attached",
+/// 把「库是否挂载」「写队列是否持有库」「轮转窗口」「standby 快照」映射成响应。
+///
+/// `rotating` 优先级最高：轮转期间 writer 也有一段时间不持有 store，若先按
+/// `(db, writer)` 推导就会把计划内轮转误报成 `broken`。
+fn audit_health(
+    db_attached: bool,
+    writer_attached: bool,
+    rotating_for: Option<Duration>,
+    status: &AuditStatus,
+) -> AuditHealth {
+    let state = match (rotating_for.is_some(), db_attached, writer_attached) {
+        (true, _, _) => "rotating",
+        (false, false, _) => "standby",
+        (false, true, false) => "broken",
+        (false, true, true) => "attached",
     };
     let attached = state == "attached";
+    let rotating = state == "rotating";
     AuditHealth {
         state,
-        lock: if attached {
+        // 轮转只发生在持有库的 active 节点上。
+        lock: if attached || rotating {
             "this_process"
         } else {
             status.lock.as_str()
         },
-        reason: if attached {
+        reason: if attached || rotating {
             None
         } else {
             Some(
@@ -118,15 +135,21 @@ fn audit_health(db_attached: bool, writer_attached: bool, status: &AuditStatus) 
                     .as_str(),
             )
         },
-        attempts: if attached { 0 } else { status.attempts },
+        attempts: if attached || rotating {
+            0
+        } else {
+            status.attempts
+        },
         retry_seconds: status.retry_seconds,
         for_seconds: if attached {
             None
+        } else if rotating {
+            rotating_for.map(|elapsed| elapsed.as_secs())
         } else {
             status.since.map(|since| since.elapsed().as_secs())
         },
         writer_attached,
-        last_error: if attached {
+        last_error: if attached || rotating {
             None
         } else {
             status.last_error.clone()
@@ -178,7 +201,7 @@ fn health_response(health: &ConfigHealth, audit: AuditHealth) -> Response {
 mod tests {
     use super::*;
     use crate::db::standby::LockOwner;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn standby_status(reason: AuditReason, attempts: u64) -> AuditStatus {
         AuditStatus {
@@ -193,7 +216,12 @@ mod tests {
 
     #[test]
     fn standby_reports_lock_owner_and_reason() {
-        let view = audit_health(false, false, &standby_status(AuditReason::LockHeld, 42));
+        let view = audit_health(
+            false,
+            false,
+            None,
+            &standby_status(AuditReason::LockHeld, 42),
+        );
         assert_eq!(view.state, "standby");
         assert_eq!(view.lock, "another_process");
         assert_eq!(view.reason, Some("lock_held"));
@@ -211,16 +239,39 @@ mod tests {
     fn broken_is_derived_when_the_writer_lost_its_store() {
         // 轮转：db 仍指向归档 inode，写队列已经 seal —— 必须报 broken，
         // 否则这个节点会一直假装在写审计。
-        let view = audit_health(true, false, &AuditStatus::default());
+        let view = audit_health(true, false, None, &AuditStatus::default());
         assert_eq!(view.state, "broken");
         assert_eq!(view.reason, Some("rotation_failed"));
         assert!(!view.writer_attached);
     }
 
     #[test]
+    fn planned_rotation_is_its_own_state_not_broken() {
+        // 正常月度轮转里也有一小段 writer 不持有 store 的窗口：必须先报
+        // rotating，否则每个月初都会被 /health 误报成 broken。
+        let view = audit_health(
+            true,
+            false,
+            Some(Duration::from_secs(3)),
+            &AuditStatus::default(),
+        );
+        assert_eq!(view.state, "rotating");
+        assert_eq!(view.lock, "this_process");
+        assert!(view.reason.is_none(), "rotating 不是故障，不该带 reason");
+        assert!(view.last_error.is_none());
+        assert_eq!(view.for_seconds, Some(3));
+        assert!(!view.writer_attached);
+
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["state"], "rotating");
+        assert!(json.get("reason").is_none());
+        assert!(json.get("attempts").is_none());
+    }
+
+    #[test]
     fn attached_hides_standby_details() {
         // 快照里残留的 standby 字段不能污染 attached 响应。
-        let view = audit_health(true, true, &standby_status(AuditReason::LockHeld, 42));
+        let view = audit_health(true, true, None, &standby_status(AuditReason::LockHeld, 42));
         assert_eq!(view.state, "attached");
         assert_eq!(view.lock, "this_process");
         assert!(view.reason.is_none());
@@ -245,7 +296,7 @@ mod tests {
             since: Some(Instant::now()),
             last_error: Some("database schema v9 is newer than this binary (v8)".to_string()),
         };
-        let view = audit_health(false, false, &status);
+        let view = audit_health(false, false, None, &status);
         assert_eq!(view.reason, Some("init_failed"));
         assert_eq!(view.lock, "unknown");
         assert_eq!(view.attempts, 7);
@@ -268,13 +319,13 @@ mod tests {
     fn status_code_still_tracks_only_the_config_file() {
         let ok = health_response(
             &config_health(true),
-            audit_health(true, true, &AuditStatus::default()),
+            audit_health(true, true, None, &AuditStatus::default()),
         );
         assert_eq!(ok.status(), StatusCode::OK);
 
         let degraded = health_response(
             &config_health(false),
-            audit_health(true, true, &AuditStatus::default()),
+            audit_health(true, true, None, &AuditStatus::default()),
         );
         assert_eq!(degraded.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(

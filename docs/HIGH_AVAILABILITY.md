@@ -507,7 +507,8 @@ kubectl -n $NS logs -f -l app=qq-gw | grep -E "standby|promoted"
 | 日志 `passthrough mode` | 配置缺 `check_config:` | 补全配置后重启 Pod |
 | `audit.state` 长时间 `standby` + `reason:"lock_held"` | 旧 Pod 还没退干净 / NFS 卡住 | 看 `audit.for_seconds`、旧 Pod 状态与 `SHUTDOWN_DEADLINE_SECS`；必要时 `kubectl delete pod --force` |
 | `audit.state` 长期 `standby` + `reason:"init_failed"` | 库损坏 / schema 比二进制新 / 权限不对，等锁不会好 | 看 `audit.last_error`；这是**不会自愈**的，要修库或换镜像 |
-| `audit.state` = `broken` | 轮转后没能接回新库（`writer_attached:false`），审计只丢不写 | 看 `audit.last_error` 与 `logs/` 下 `record_*.db`；修好后重启 Pod 重新走轮转 |
+| `audit.state` = `rotating` | 月初的计划内轮转（`seal` → `rename` → 新库 → `resume`），正常只有秒级 | 看 `for_seconds` 与 `logs/` 下 `record_YYYYMM.db`；持续数分钟说明卡在 checkpoint 或 NFS |
+| `audit.state` = `broken` | 轮转后没能接回新库（`writer_attached:false` 且不在轮转），审计只丢不写 | 看 `audit.last_error` 与 `logs/` 下 `record_*.db`；修好后重启 Pod 重新走轮转 |
 | 审计接口 503 | 直连了 BACKUP 节点（那里其实没 Pod） | 只通过 VIP 访问 |
 | 切换后 VIP 在但连不上 | 新 Pod 还在启动 | `kubectl get pods -w`；正常 2~4s |
 

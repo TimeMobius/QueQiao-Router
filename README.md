@@ -434,15 +434,15 @@ openai_clients:
 
 | 字段 | 取值 | 含义 |
 | :--- | :--- | :--- |
-| `state` | `attached` / `standby` / `broken` | 本进程在写审计 / 没挂上库 / 曾挂上后失联（轮转 `seal` 后没能 `resume`） |
+| `state` | `attached` / `standby` / `rotating` / `broken` | 本进程在写审计 / 没挂上库 / 正在做计划内月度轮转（正常，通常秒级）/ 曾挂上后失联且不在轮转（轮转 `seal` 后没能 `resume`） |
 | `lock` | `this_process` / `another_process` / `unknown` | 与库**文件锁**的关系。turso 只回一句 `File is locked by another process`，拿不到持锁者的 PID / 主机 |
 | `reason` | `lock_held` / `file_missing` / `init_failed` / `rotation_failed` | 前两个会自愈；后两个必须人动手 |
 | `attempts` / `retry_seconds` | 数字 | 已重试多少次、下次几秒后 |
-| `for_seconds` | 数字 | 已经不可用多久了（`attached` 时省略） |
-| `writer_attached` | 布尔 | 写队列是否真的持有库；`state=broken` 时为 `false` |
+| `for_seconds` | 数字 | 当前状态持续了多久；`rotating` 时是「轮转已经跑了多久」（`attached` 时省略） |
+| `writer_attached` | 布尔 | 写队列是否真的持有库；`broken` 与轮转窗口内为 `false` |
 | `last_error` | 字符串 | 最后一次失败原因（原样来自 turso，可能带库文件路径） |
 
-`standby` 是正常的冷备形态，`broken` 需要人处理——两者都不该触发重启或摘流，所以状态码仍只由配置文件决定。
+`standby` 是正常的冷备形态，`rotating` 是计划内的月度轮转（`seal` 到 `resume` 之间写队列短暂没有库，此时报 `rotating` 而不是 `broken`），`broken` 才需要人处理——三者都不该触发重启或摘流，所以状态码仍只由配置文件决定。
 
 配置健康同时暴露为 Prometheus 指标（`/metrics`）：
 
