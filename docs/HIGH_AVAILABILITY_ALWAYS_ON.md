@@ -216,12 +216,18 @@ spec:
             - name: shared
               mountPath: /app/logs
               subPath: logs
+          # 内存：鉴权插件的结果缓存预算 4 GiB（进程内硬编码上限）、单请求 body
+          # 上限 64 MiB（解析后放大 2~4 倍）、审计写队列 10000 条——三者叠加时
+          # 2 GiB 会被击穿。按 32 GiB 留足峰值与 mimalloc 不还页的余量；
+          # 如果收紧了 MAX_REQUEST_BODY_BYTES / AUDIT_QUEUE_CAPACITY 可以按比例下调。
+          # 注意 limit 不要超过节点可分配内存（留出系统与其它 pod 的余量），
+          # 否则 cgroup 限制形同虚设，OOM 会发生在节点层、可能波及其它工作负载。
           resources:
             requests:
               cpu: "1"
-              memory: "512Mi"
+              memory: "4Gi"
             limits:
-              memory: "2Gi"
+              memory: "32Gi"
           # 大库首次探测/迁移可能几分钟
           startupProbe:
             tcpSocket:
