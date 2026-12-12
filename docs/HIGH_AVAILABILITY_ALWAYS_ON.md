@@ -340,6 +340,10 @@ vrrp_instance VI_GW {
 | `livenessProbe` | `exec` + `curl` | HTTP 503 表示**配置坏了**，此时重启只会 `CrashLoop`（启动会 panic）；而 TCP 探针检测不到进程假死（内核 backlog 仍能握手）。所以要「有响应就算活、没响应才算死」 |
 | `readinessProbe` | `tcpSocket` | 没有 Service，不参与导流；保持 Ready 以免影响 DaemonSet 滚动 |
 
+探针与 `/metrics` 的请求**不写访问日志**（`should_skip_access_log` 直接跳过），
+所以 standby 进入后不会因为 kubelet 每 10s 探一次就持续刷日志；
+standby 的重试日志也只在进入时打一条 `info`，之后降到 `debug`。
+
 停止过程：
 
 ```

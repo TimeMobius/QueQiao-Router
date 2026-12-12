@@ -37,9 +37,18 @@ fn truncate_token_for_log(token: &str) -> String {
     }
 }
 
-/// 面板请求被有意排除在访问日志之外（轮询频繁，记录只产生无谓磁盘 I/O）
+/// 高频轮询端点被有意排除在访问日志之外，避免无谓的磁盘 I/O：
+///
+/// - `/dashboard*`：面板及其静态资源、面板 API，前端轮询频繁；
+/// - `/health`：编排器（kubelet 探针、LB 健康检查）每几秒一次；
+/// - `/metrics`：Prometheus 抓取。
+///
+/// 这三个端点的可用性有各自的观测手段（pod 状态、keepalived、Prometheus 自身），
+/// 不需要在业务访问日志里再留一份。
 fn should_skip_access_log(path: &str) -> bool {
-    path == "/dashboard" || path.starts_with("/dashboard/")
+    matches!(path, "/health" | "/metrics")
+        || path == "/dashboard"
+        || path.starts_with("/dashboard/")
 }
 
 /// 访问日志中间件
@@ -210,11 +219,19 @@ mod tests {
     }
 
     #[test]
+    fn skips_probe_and_metrics_endpoints() {
+        // kubelet 探针与 Prometheus 抓取是高频轮询，不能进业务访问日志。
+        assert!(should_skip_access_log("/health"));
+        assert!(should_skip_access_log("/metrics"));
+    }
+
+    #[test]
     fn keeps_logging_other_routes() {
         assert!(!should_skip_access_log("/"));
-        assert!(!should_skip_access_log("/health"));
-        assert!(!should_skip_access_log("/metrics"));
         assert!(!should_skip_access_log("/v1/chat/completions"));
         assert!(!should_skip_access_log("/dashboardx"));
+        // 只做精确匹配：带子路径的健康检查风格端点仍需记录。
+        assert!(!should_skip_access_log("/healthz"));
+        assert!(!should_skip_access_log("/metrics/extra"));
     }
 }

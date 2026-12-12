@@ -224,7 +224,9 @@ pub fn spawn_attach(app_state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
                         )
                         .await;
                     if lock_contention {
-                        if attempts == 1 || attempts.is_multiple_of(LOG_EVERY) {
+                        // 只在进入 standby 时打一条 info；之后每次重试降到 debug。
+                        // 否则按 LOG_EVERY 周期写 system 日志，standby 一天要白写几千行。
+                        if attempts == 1 {
                             info!(
                                 attempts,
                                 retry_sec = interval.as_secs(),
