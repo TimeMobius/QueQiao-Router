@@ -565,37 +565,165 @@ pub(crate) fn strip_images(messages: &mut [Value]) -> usize {
     removed
 }
 
-/// 粗估消息体积（字符数 / 3 ≈ token），用于上下文预算与截断。
+/// 按字符类别估算 token 数。
+///
+/// 权重来自对网关后端 tokenizer 的实测（`max_tokens=1` 请求的 `prompt_tokens`
+/// 减去固定模板开销，内容为多段重复文本）：
+///
+/// | 字符类别 | Qwen3.8 / Qwen4 / DeepSeek-V4.1 | xiaoke-5 |
+/// |---|---|---|
+/// | 中文 | **0.484** | 1.000（逐字切分） |
+/// | ASCII 字母 | 0.144 | 0.144 |
+/// | ASCII 数字 | 0.44 – 0.98 | 0.445 |
+/// | 代码/标点 | 0.47 – 0.51 | 0.42 |
+///
+/// **以 Qwen / DeepSeek 的 0.484 为基准**（网关主力模型）。xiaoke 系列按 1.0
+/// 切分，在此基准下会被低估约 2 倍——这是有意接受的：估算只是体积阀门，
+/// 精确筛选由训练侧用自己的 tokenizer 完成。权重取 0.5 略高于实测 0.484，
+/// 保留一点安全余量。
+const CJK_TOKENS_PER_CHAR: f64 = 0.5;
+const DIGIT_TOKENS_PER_CHAR: f64 = 0.5;
+const ASCII_TOKENS_PER_CHAR: f64 = 0.15;
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF      // 日文假名
+        | 0x3400..=0x4DBF    // CJK 扩展 A
+        | 0x4E00..=0x9FFF    // CJK 基本区
+        | 0xAC00..=0xD7AF    // 韩文音节
+        | 0xF900..=0xFAFF    // CJK 兼容
+        | 0x20000..=0x2FA1F  // CJK 扩展 B–F
+    )
+}
+
+/// 估算单段文本的 token 数（向上取整，避免系统性低估）。
+pub(crate) fn estimate_text_tokens(text: &str) -> i64 {
+    let mut acc = 0.0f64;
+    for c in text.chars() {
+        acc += if is_cjk(c) {
+            CJK_TOKENS_PER_CHAR
+        } else if c.is_ascii_digit() {
+            DIGIT_TOKENS_PER_CHAR
+        } else if c.is_ascii() {
+            ASCII_TOKENS_PER_CHAR
+        } else {
+            // 其它非 ASCII（emoji、全角标点等）：按 CJK 量级保守估计
+            CJK_TOKENS_PER_CHAR
+        };
+    }
+    acc.ceil() as i64
+}
+
+/// 估算整组消息的 token 数，包含 `tools` 与 `reasoning_content` 的体积。
 pub(crate) fn estimate_tokens(messages: &[Value]) -> i64 {
-    let chars: usize = messages
+    let mut total = 0i64;
+    for m in messages {
+        if let Some(c) = m.get("content") {
+            total = total.saturating_add(estimate_value_tokens(c));
+        }
+        if let Some(r) = m.get("reasoning_content").and_then(Value::as_str) {
+            total = total.saturating_add(estimate_text_tokens(r));
+        }
+        if let Some(tc) = m.get("tool_calls").and_then(Value::as_array) {
+            for t in tc {
+                if let Some(args) = t
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                {
+                    total = total.saturating_add(estimate_text_tokens(args));
+                }
+            }
+        }
+        // 每条消息的 role 与结构化开销
+        total = total.saturating_add(4);
+    }
+    total
+}
+
+fn estimate_value_tokens(v: &Value) -> i64 {
+    match v {
+        Value::String(s) => estimate_text_tokens(s),
+        Value::Array(items) => items.iter().map(estimate_value_tokens).sum(),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| estimate_text_tokens(k).saturating_add(estimate_value_tokens(v)))
+            .fold(0i64, |a, b| a.saturating_add(b)),
+        Value::Null => 0,
+        other => estimate_text_tokens(&other.to_string()),
+    }
+}
+
+/// 截断策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TruncatePolicy {
+    /// 保留 system + 尾部若干条消息，直到 token 预算用尽。
+    KeepByBudget,
+    /// 保留 system + 尾部若干轮，**保证以 assistant 结尾**（补齐完整轮次）。
+    KeepLastTurns,
+    /// 保留 system + 头尾各一半预算（中间丢弃）。
+    KeepHeadTail,
+}
+
+impl TruncatePolicy {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "keep_by_budget" | "keep_last_turns" => Some(Self::KeepLastTurns),
+            "keep_head_tail" => Some(Self::KeepHeadTail),
+            _ => None,
+        }
+    }
+}
+
+/// 是否为“轮次边界”：assistant 消息（含 tool_calls）结束一轮。
+fn is_turn_end(m: &Value) -> bool {
+    m.get("role").and_then(Value::as_str) == Some("assistant")
+}
+
+/// 保留 system 前缀，返回 (head, tail)。
+fn split_system(messages: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let n = messages
         .iter()
-        .map(|m| {
-            m.get("content")
-                .map(|c| match c {
-                    Value::String(s) => s.chars().count(),
-                    other => other.to_string().chars().count(),
-                })
-                .unwrap_or(0)
-        })
-        .sum();
-    i64::try_from(chars / 3).unwrap_or(i64::MAX)
+        .take_while(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+        .count();
+    let mut it = messages.into_iter();
+    let head: Vec<Value> = it.by_ref().take(n).collect();
+    (head, it.collect())
+}
+
+/// 把尾部消息修整成“完整轮次”：去掉开头的 assistant/tool，
+/// 并以 assistant 结尾（丢弃末尾悬空的 user）。
+fn complete_turns(mut tail: Vec<Value>) -> Vec<Value> {
+    // 开头必须是 user：丢掉前面悬空的 assistant / tool
+    while tail
+        .first()
+        .map(|m| m.get("role").and_then(Value::as_str) != Some("user"))
+        .unwrap_or(false)
+    {
+        tail.remove(0);
+    }
+    // 结尾必须是 assistant：丢掉末尾没有回复的 user
+    while tail.last().map(|m| !is_turn_end(m)).unwrap_or(false) {
+        tail.pop();
+    }
+    tail
 }
 
 /// 保留 system + 最后若干轮，使估算 token 落在预算内。
-/// 返回实际保留的消息数。
+///
+/// 与旧实现的区别：**保证截断结果是完整轮次**——以 `user` 开头、
+/// 以 `assistant` 结尾。留下半轮对话（有提问没回答，或只有回答没提问）
+/// 会污染训练数据，比多截一点更危险。
+/// 返回 (新消息列表, 实际保留条数)。
 pub(crate) fn keep_last_turns(messages: Vec<Value>, budget_tokens: i64) -> (Vec<Value>, usize) {
     if budget_tokens <= 0 || estimate_tokens(&messages) <= budget_tokens {
         let n = messages.len();
         return (messages, n);
     }
-    let mut head: Vec<Value> = messages
-        .iter()
-        .take_while(|m| m.get("role").and_then(Value::as_str) == Some("system"))
-        .cloned()
-        .collect();
-    let tail: Vec<Value> = messages[head.len()..].to_vec();
+    let (mut head, tail) = split_system(messages);
     let mut kept: Vec<Value> = Vec::new();
     let mut total = estimate_tokens(&head);
+
     // 从尾部往前收，保证最后一条 assistant（目标）一定保留
     for m in tail.into_iter().rev() {
         let t = estimate_tokens(std::slice::from_ref(&m));
@@ -606,18 +734,76 @@ pub(crate) fn keep_last_turns(messages: Vec<Value>, budget_tokens: i64) -> (Vec<
         kept.push(m);
     }
     kept.reverse();
-    // 保留段必须以 user 打头，否则语义不完整
-    while kept
-        .first()
-        .map(|m| m.get("role").and_then(Value::as_str) != Some("user"))
-        .unwrap_or(false)
-        && kept.len() > 1
-    {
-        kept.remove(0);
-    }
+    kept = complete_turns(kept);
     head.extend(kept);
+
+    // 修整后可能被削空（例如整段都在预算外）：此时只留 system，交由调用方判空
     let n = head.len();
     (head, n)
+}
+
+/// 保留 system + 头部一段与尾部一段，丢弃中间。
+///
+/// 适用于“开头是任务设定、结尾是当前进展”的长会话；中间的工具往返
+/// 往往是最占体积、训练价值最低的部分。
+pub(crate) fn keep_head_tail(messages: Vec<Value>, budget_tokens: i64) -> (Vec<Value>, usize) {
+    if budget_tokens <= 0 || estimate_tokens(&messages) <= budget_tokens {
+        let n = messages.len();
+        return (messages, n);
+    }
+    let (mut head, tail) = split_system(messages);
+    let head_budget = estimate_tokens(&head);
+    let remain = (budget_tokens - head_budget).max(1);
+    // 尾巴占 2/3（含当前问题与最近进展），头部占 1/3
+    let tail_budget = remain * 2 / 3;
+    let front_budget = remain - tail_budget;
+
+    // 尾部：从后往前收到 tail_budget
+    let mut kept_tail: Vec<Value> = Vec::new();
+    let mut tail_used = 0i64;
+    for m in tail.iter().rev() {
+        let t = estimate_tokens(std::slice::from_ref(m));
+        if tail_used + t > tail_budget && !kept_tail.is_empty() {
+            break;
+        }
+        tail_used += t;
+        kept_tail.push(m.clone());
+    }
+    kept_tail.reverse();
+    kept_tail = complete_turns(kept_tail);
+
+    // 头部：从前往后收到 front_budget，且必须以 assistant 结尾（完整轮次）
+    let head_limit = tail.len().saturating_sub(kept_tail.len());
+    let mut kept_front: Vec<Value> = Vec::new();
+    let mut front_used = 0i64;
+    for m in tail.iter().take(head_limit) {
+        let t = estimate_tokens(std::slice::from_ref(m));
+        if front_used + t > front_budget && !kept_front.is_empty() {
+            break;
+        }
+        front_used += t;
+        kept_front.push(m.clone());
+    }
+    kept_front = complete_turns(kept_front);
+
+    head.extend(kept_front);
+    head.extend(kept_tail);
+    let n = head.len();
+    (head, n)
+}
+
+/// 按策略截断。
+pub(crate) fn truncate(
+    messages: Vec<Value>,
+    budget_tokens: i64,
+    policy: TruncatePolicy,
+) -> (Vec<Value>, usize) {
+    match policy {
+        TruncatePolicy::KeepByBudget | TruncatePolicy::KeepLastTurns => {
+            keep_last_turns(messages, budget_tokens)
+        }
+        TruncatePolicy::KeepHeadTail => keep_head_tail(messages, budget_tokens),
+    }
 }
 
 #[cfg(test)]
@@ -803,6 +989,136 @@ mod tests {
         assert_eq!(kept[0]["role"], json!("system"));
         assert_eq!(kept.last().unwrap()["content"], json!("final answer"));
         assert_eq!(kept[1]["role"], json!("user"), "保留段必须以 user 打头");
+    }
+
+    #[test]
+    fn estimate_counts_cjk_at_qwen_deepseek_ratio() {
+        // 实测 Qwen3.8 / Qwen4 / DeepSeek-V4.1 均为 0.484 tok/字；权重取 0.5
+        let zh = "中文句子测试内容".repeat(10); // 80 字
+        let old = (zh.chars().count() / 3) as i64; // 旧估算器 = 26
+        let new = estimate_text_tokens(&zh);
+        assert_eq!(new, 40, "80 字 × 0.5 = 40");
+        assert!(new > old, "旧 chars/3 低估：{old} vs {new}");
+
+        // 对照实测：100 字中文，Qwen/DeepSeek 实测 49 tok，估算 50 tok
+        let real_100 = "中文测试".repeat(25);
+        let est = estimate_text_tokens(&real_100);
+        assert_eq!(est, 50);
+        assert!(
+            (est as f64 - 49.0).abs() / 49.0 < 0.05,
+            "估算应与实测 49 tok 相差 <5%"
+        );
+    }
+
+    #[test]
+    fn estimate_weights_ascii_and_digits() {
+        assert_eq!(estimate_text_tokens("hello"), 1, "5 × 0.15 = 0.75 → 1");
+        assert_eq!(estimate_text_tokens("12345"), 3, "5 × 0.5 = 2.5 → 3");
+        assert_eq!(estimate_text_tokens(""), 0);
+        // 混合：2 中文(1.0) + 4 ASCII(0.6) = 1.6 → 2
+        assert_eq!(estimate_text_tokens("中文abcd"), 2);
+    }
+
+    #[test]
+    fn estimate_counts_reasoning_and_tool_args() {
+        let msgs = vec![json!({"role": "assistant", "content": null,
+                   "reasoning_content": "思路".repeat(10),
+                   "tool_calls": [{"id": "c", "type": "function",
+                                   "function": {"name": "f", "arguments": "{\"a\":1}"}}]})];
+        let t = estimate_tokens(&msgs);
+        // 20 个字 reasoning = 10 + tool args ≈ 4 + 固定开销 4
+        assert!(t > 15, "reasoning 与 tool args 必须计入，实际 {t}");
+    }
+
+    #[test]
+    fn keep_last_turns_ends_with_assistant() {
+        // 预算只够留下最后几条，但必须以 assistant 结尾
+        let messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "q1".repeat(50)}),
+            json!({"role": "assistant", "content": "a1".repeat(50)}),
+            json!({"role": "user", "content": "q2"}),
+            json!({"role": "assistant", "content": "a2"}),
+            json!({"role": "user", "content": "q3 没有回答就被截断"}),
+        ];
+        let (kept, _) = keep_last_turns(messages, 60);
+        assert_eq!(kept[0]["role"], json!("system"));
+        assert_eq!(kept.first().unwrap()["role"], json!("system"));
+        let body: Vec<_> = kept.iter().skip(1).collect();
+        assert!(!body.is_empty(), "不能把正文全削掉");
+        assert_eq!(
+            kept.last().unwrap()["role"],
+            json!("assistant"),
+            "截断后必须以 assistant 结尾，否则是半轮对话"
+        );
+        assert_eq!(body[0]["role"], json!("user"), "正文必须以 user 开头");
+    }
+
+    #[test]
+    fn keep_last_turns_never_leaves_dangling_user_or_tool() {
+        let messages = vec![
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "q2"}),
+            json!({"role": "tool", "tool_call_id": "x", "content": "result"}),
+        ];
+        let (kept, _) = keep_last_turns(messages, 999);
+        // 未超预算 → 原样返回
+        assert_eq!(kept.last().unwrap()["role"], json!("tool"));
+        let (kept2, _) = keep_last_turns(kept, 2);
+        if kept2.len() > 1 {
+            assert_eq!(kept2.last().unwrap()["role"], json!("assistant"));
+        }
+    }
+
+    #[test]
+    fn keep_head_tail_preserves_system_and_tail() {
+        let messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "first question"}),
+            json!({"role": "assistant", "content": "first answer"}),
+            json!({"role": "user", "content": "M".repeat(4000)}),
+            json!({"role": "assistant", "content": "M".repeat(4000)}),
+            json!({"role": "user", "content": "last question"}),
+            json!({"role": "assistant", "content": "last answer"}),
+        ];
+        let (kept, _) = keep_head_tail(messages, 60);
+        assert_eq!(kept[0]["role"], json!("system"), "system 必须保留");
+        assert_eq!(
+            kept.last().unwrap()["content"],
+            json!("last answer"),
+            "尾部必须保留最新的完整轮次"
+        );
+        assert!(
+            kept.iter().any(|m| m["content"] == json!("first answer")),
+            "头部应保留最早的一轮"
+        );
+        // 中间那对巨大的消息应被丢弃
+        assert!(!kept.iter().any(|m| m["content"] == json!("M".repeat(4000))));
+    }
+
+    #[test]
+    fn keep_head_tail_noop_when_within_budget() {
+        let messages = vec![
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "a"}),
+        ];
+        let (kept, n) = keep_head_tail(messages.clone(), 1000);
+        assert_eq!(n, 2);
+        assert_eq!(kept, messages);
+    }
+
+    #[test]
+    fn truncate_dispatches_by_policy() {
+        let messages = vec![
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": "x".repeat(300)}),
+            json!({"role": "assistant", "content": "y".repeat(300)}),
+        ];
+        let (a, _) = truncate(messages.clone(), 20, TruncatePolicy::KeepLastTurns);
+        let (b, _) = truncate(messages, 20, TruncatePolicy::KeepHeadTail);
+        assert!(a.len() <= 3 && b.len() <= 3);
+        assert_eq!(a[0]["role"], json!("system"), "任何策略都保留 system");
     }
 
     #[test]

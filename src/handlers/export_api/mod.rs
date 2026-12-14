@@ -30,6 +30,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::db::records_query::{split_multi, ListParams, ShardInput};
 use crate::db::store::AuditStore;
+use crate::handlers::export_api::adapter::TruncatePolicy;
 use crate::handlers::export_api::producer::{spawn, Job, JobOptions};
 use crate::handlers::export_api::throttle::ThrottleConfig;
 use crate::state::app_state::AppState;
@@ -305,15 +306,16 @@ async fn prepare(app: &Arc<AppState>, p: ExportParams) -> Result<Prepared, Respo
             ))
         }
     };
-    let allow_truncate = match p.truncate.as_deref() {
-        None | Some("keep_last_turns") => true,
-        Some("drop") => false,
-        Some("keep_head_tail") => true,
+    // None = drop（整条跳过）；其余走具体策略，且保证结果仍是完整轮次
+    let truncate_policy = match p.truncate.as_deref() {
+        None | Some("keep_last_turns") => Some(TruncatePolicy::KeepLastTurns),
+        Some("keep_head_tail") => Some(TruncatePolicy::KeepHeadTail),
+        Some("drop") => None,
         Some(other) => {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "invalid_param",
-                format!("`truncate` must be keep_last_turns|drop, got {other}"),
+                format!("`truncate` must be keep_last_turns|keep_head_tail|drop, got {other}"),
             ))
         }
     };
@@ -426,7 +428,7 @@ async fn prepare(app: &Arc<AppState>, p: ExportParams) -> Result<Prepared, Respo
             list,
             opts: JobOptions {
                 meta_inline,
-                allow_truncate,
+                truncate_policy,
                 max_context_tokens,
                 finish_reasons,
                 min_tokens,

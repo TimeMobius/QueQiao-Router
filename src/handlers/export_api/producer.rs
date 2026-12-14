@@ -20,7 +20,7 @@ use crate::db::records_query::{query_records_multi_opts, ListParams, ShardInput}
 use crate::db::store::AuditStore;
 use crate::db::writer::AuditWriter;
 use crate::handlers::export_api::adapter::{
-    adapt, estimate_tokens, keep_last_turns, strip_images, Skip,
+    adapt, estimate_tokens, strip_images, truncate, Skip, TruncatePolicy,
 };
 use crate::handlers::export_api::throttle::{AdaptiveThrottle, Level, PageSizer, ThrottleConfig};
 
@@ -30,7 +30,7 @@ type ZstdEncoder = zstd::stream::write::Encoder<'static, Vec<u8>>;
 #[derive(Debug, Clone)]
 pub(crate) struct JobOptions {
     pub meta_inline: bool,
-    pub allow_truncate: bool,
+    pub truncate_policy: Option<TruncatePolicy>,
     pub max_context_tokens: i64,
     pub finish_reasons: Vec<String>,
     pub min_tokens: i64,
@@ -304,10 +304,10 @@ async fn render_one(
         && (ctx_tokens > job.opts.max_context_tokens
             || estimate_tokens(&messages) > job.opts.max_context_tokens)
     {
-        if !job.opts.allow_truncate {
+        let Some(policy) = job.opts.truncate_policy else {
             return Err(Skip::TooLong);
-        }
-        let (trimmed, n) = keep_last_turns(messages, job.opts.max_context_tokens);
+        };
+        let (trimmed, n) = truncate(messages, job.opts.max_context_tokens, policy);
         messages = trimmed;
         kept = n;
         truncated = true;
@@ -329,7 +329,15 @@ async fn render_one(
             "_export".into(),
             json!({
                 "truncated": truncated,
-                "truncatePolicy": if truncated { json!("keep_last_turns") } else { Value::Null },
+                "truncatePolicy": if truncated {
+                    json!(match job.opts.truncate_policy {
+                        Some(TruncatePolicy::KeepHeadTail) => "keep_head_tail",
+                        Some(TruncatePolicy::KeepByBudget) => "keep_by_budget",
+                        Some(TruncatePolicy::KeepLastTurns) | None => "keep_last_turns",
+                    })
+                } else {
+                    Value::Null
+                },
                 "ctxMessages": ctx_messages,
                 "ctxMessagesKept": kept,
                 "ctxTokens": ctx_tokens,

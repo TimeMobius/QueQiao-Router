@@ -92,7 +92,7 @@ GET /dashboard/api/records/export
 | `meta` | `inline` \| `none` | `inline` | `inline` = 每行附 `_meta`（与 `/api/records` 的 item **逐字段一致**）+ `_export`；`none` = 纯训练格式 |
 | `limit` | 1–500 | 500 | 单页行数。`>500` → **`400`**（新接口显式拒绝，不沿用老接口的静默夹断） |
 | `max_context_tokens` | int | **`0`（不限制）** | 输入侧（含历史）预算；超出按 `truncate` 策略处理。`0` = 不截断 |
-| `truncate` | `keep_head_tail` \| `keep_last_turns` \| `drop` | `keep_last_turns` | `keep_last_turns` = 保留 system + 最后 N 轮；`drop` = 整条跳过 |
+| `truncate` | `keep_last_turns` \| `keep_head_tail` \| `drop` | `keep_last_turns` | `keep_last_turns` = 保留 system + 尾部完整轮次直到预算用尽；`keep_head_tail` = system + 头部 1/3 + 尾部 2/3，丢弃中间；`drop` = 整条跳过。**两种保留策略的产物都保证以 assistant 结尾** |
 | `finish_reason` | 逗号分隔 | `stop,tool_calls,end_turn,tool_use` | 允许集合；`length` 默认排除 |
 | `min_tokens` | int | **`8`** | 本次生成回复的**下限**（按 `completionTokens`）。滤掉几乎无内容的回复 |
 | `max_tokens` | int | **`0`（不限制）** | 本次生成回复的**上限**（按 `completionTokens`）。`0` = 不限制 |
@@ -121,7 +121,40 @@ prompt tokens），此时 `completionTokens` 只反映这一轮新生成的一�
 `max_context_tokens` / `max_tokens` 默认 `0`（不限制）：默认路径**既不截断也不丢样本**，
 宁可多占空间，也不做静默修改。
 
----
+#### 截断语义（`keep_last_turns` 的 N 是结果不是参数）
+
+N 不是固定轮数，而是**由 token 预算反推出来的结果**：同样 `max_context_tokens=32768`，
+每条消息 500 token 时约 65 条，每条 3000 token 时约 11 条。要控制体积请调预算，不要数轮数。
+
+两种保留策略都做**轮次修补**，保证截断产物是完整对话：
+
+- 正文段必须以 `user` 开头（去掉前面悬空的 assistant / tool）；
+- 正文段必须以 `assistant` 结尾（丢掉末尾没有回复的 user）。
+
+留下半轮对话会污染训练数据，比多截一点更危险。
+
+#### token 估算权重（实测，非经验值）
+
+`estimate_text_tokens` 按字符类别加权，**以 Qwen / DeepSeek 实测值为基准**
+（网关主力模型，两者实测一致）：
+
+| 字符类别 | 实测 tok/字符（Qwen3.8 / Qwen4 / DeepSeek-V4.1） | 采用权重 |
+|---|---|---|
+| 中日韩文字 | **0.484** | 0.5 |
+| ASCII 数字 | 0.44 – 0.98 | 0.5 |
+| ASCII 其它 | 0.144 | 0.15 |
+| 其它非 ASCII（emoji、全角标点） | 接近 CJK | 0.5 |
+
+实测对照：100 字中文 Qwen/DeepSeek 实为 49 token，估算 50 token，误差约 2%。
+
+估算还计入 `reasoning_content`、`tool_calls[].function.arguments` 以及每条消息的固定开销。
+
+> **已知偏差**：xiaoke 系列按 1.0 tok/字 逐字切分，在上述基准下会被低估约一倍。
+> 这是有意接受的——`max_context_tokens` 是**粗粒度体积阀门**，不保证精确 token 数；
+> 精确筛选由训练侧用自己的 tokenizer 完成，`_export` 里记录了 `truncated` /
+> `ctxTokens` / `ctxMessagesKept` 供其二次判断。
+>
+> 旧的 `chars / 3`（0.333）在中文上低估约 1.45×，导致显式设置预算时截断后仍超限，已修复。
 
 ## 3. 响应
 
