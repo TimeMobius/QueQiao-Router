@@ -1,7 +1,12 @@
 //! 导出生产者：**专用线程 + 独立 `current_thread` runtime** 上的游标循环。
 //!
 //! 与主 runtime 之间只通过有界 `mpsc` 传递已序列化的字节：
-//! - 解压、归一化、序列化都在本线程完成，不占 tokio worker；
+//! - 分页查询（DB 读）与网络发送都在本线程**串行**完成，避免给 DB / IO 施加并发压力；
+//! - **解压 + 解析 + 归一化 + 序列化**这段纯 CPU 工作交给内部 rayon 线程池并行，
+//!   每个 `max_context_tokens` 相关的估算/截断/拼接也都在工作线程完成；
+//! - 工作线程数有限（默认 `min(核数, 8)`，可用环境变量 `QQ_EXPORT_WORKERS` 覆盖），
+//!   且导出本就跑在独立 std 线程 + 独立 runtime 上，不占用网关转发 worker，
+//!   因此对主转发路径几乎无影响；
 //! - 有界 channel 提供背压；客户端断开 → `send` 失败 → 循环立即退出；
 //! - 每页开始前读一次审计写队列水位，按 [`AdaptiveThrottle`] 自适应降速。
 
@@ -11,11 +16,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
+use rayon::prelude::*;
+use rayon::ThreadPool;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::db::records::load_payload_from;
+use crate::db::records::{load_raw_payload_from, RawPayload};
 use crate::db::records_query::{query_records_multi_opts, ListParams, ShardInput};
 use crate::db::store::AuditStore;
 use crate::db::writer::AuditWriter;
@@ -26,6 +33,9 @@ use crate::handlers::export_api::adapter::{
 use crate::handlers::export_api::throttle::{AdaptiveThrottle, Level, PageSizer, ThrottleConfig};
 
 type ZstdEncoder = zstd::stream::write::Encoder<'static, Vec<u8>>;
+
+/// 默认工作线程上限：既避免在多核机器上过度占用，又能让 CPU 不再成为瓶颈。
+const DEFAULT_WORKER_CAP: usize = 8;
 
 /// 导出的行为参数（已在 handler 侧校验过）。
 #[derive(Debug, Clone)]
@@ -43,6 +53,8 @@ pub(crate) struct JobOptions {
     pub images: ImagesMode,
     pub compress_zstd: bool,
     pub page_limit: i64,
+    /// 归一化并行工作线程数；`0` = 自动（min(核数, DEFAULT_WORKER_CAP)，可被环境变量覆盖）。
+    pub workers: usize,
     pub throttle: ThrottleConfig,
 }
 
@@ -82,6 +94,49 @@ pub(crate) fn spawn(
         .map(|_| ())
 }
 
+/// 解析最终工作线程数：显式传入优先，其次环境变量，最后 min(核数, 上限)。
+fn resolve_workers(requested: usize) -> usize {
+    if requested > 0 {
+        return requested;
+    }
+    if let Some(n) = std::env::var("QQ_EXPORT_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+    {
+        return n;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(DEFAULT_WORKER_CAP)
+        .max(1)
+}
+
+/// 单条记录的原始取数结果（尚未解压/解析）。
+enum Fetched {
+    /// 已取到压缩字节，待工作线程解压+解析+归一化。
+    Rec(Box<FetchedRecord>),
+    /// 取数阶段就确定的跳过原因（无 id / 无 payload 等）。
+    Skip(Skip),
+}
+
+struct FetchedRecord {
+    /// 该行来自列表查询的 item（含 finishReason / tokens / 用于 `_meta`）。
+    meta: Value,
+    raw: RawPayload,
+}
+
+/// 单条记录并行处理后的产物。
+struct Outcome {
+    /// 成功则为一整行 JSON（不含换行）。
+    line: Option<String>,
+    /// 失败则为跳过原因。
+    skip: Option<Skip>,
+    /// 若触达去重步骤，则携带请求指纹（用于串行阶段判定“首条保留”）。
+    digest: Option<[u8; 32]>,
+}
+
 async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
     let started = Instant::now();
     let mut stores: HashMap<String, Arc<AuditStore>> = HashMap::new();
@@ -89,6 +144,23 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
     for a in &job.archives {
         stores.insert(a.id.clone(), a.store.clone());
     }
+
+    // 归一化并行线程池（独立于 tokio 与主 runtime；建失败则退化为串行）
+    let workers = resolve_workers(job.opts.workers);
+    let pool: Option<Arc<ThreadPool>> = match rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|i| format!("qq-export-w{i}"))
+        .build()
+    {
+        Ok(p) => {
+            tracing::info!(workers, "export normalization pool ready");
+            Some(Arc::new(p))
+        }
+        Err(error) => {
+            tracing::warn!(%error, workers, "export pool build failed; running single-threaded");
+            None
+        }
+    };
 
     let mut throttle = AdaptiveThrottle::new(job.opts.throttle.clone());
     // 单页行数按实测行体积自适应，避免一页渲染出上百 MB
@@ -134,19 +206,66 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
             break;
         }
 
+        // ── 阶段一：DB 读（串行）────────────────────────────────────────
+        // 仅取压缩字节，不解压；解压交给下面的工作线程。这样持有 DB 连接的
+        // 时刻只包含「查询 + 拷贝字节」，不包含 CPU 密集的 zstd 解压。
+        let mut fetched: Vec<Fetched> = Vec::with_capacity(items.len());
+        for item in &items {
+            let Some(id) = item.get("id").and_then(Value::as_i64) else {
+                fetched.push(Fetched::Skip(Skip::Unparsable));
+                continue;
+            };
+            let shard = item
+                .get("shard")
+                .and_then(Value::as_str)
+                .unwrap_or("active");
+            let Some(store) = stores.get(shard) else {
+                fetched.push(Fetched::Skip(Skip::NoPayload));
+                continue;
+            };
+            match load_raw_payload_from(store, id).await {
+                Some(raw) => fetched.push(Fetched::Rec(Box::new(FetchedRecord {
+                    meta: item.clone(),
+                    raw,
+                }))),
+                None => fetched.push(Fetched::Skip(Skip::NoPayload)),
+            }
+        }
+
+        // ── 阶段二：解压 + 归一化 + 序列化（并行，纯 CPU）───────────────
+        let opts = &job.opts;
+        let outcomes: Vec<Outcome> = match pool.as_deref() {
+            Some(pool) => pool.install(|| {
+                fetched
+                    .par_iter()
+                    .map(|f| process_fetched(opts, f))
+                    .collect()
+            }),
+            None => fetched.iter().map(|f| process_fetched(opts, f)).collect(),
+        };
+
+        // ── 阶段三：按原始顺序做去重判定 + 组装字节（串行）────────────
         let mut buf = String::new();
         let mut rendered = 0usize;
-        for item in &items {
-            match render_one(&job, item, &stores, &mut seen).await {
-                Ok(line) => {
+        for outcome in outcomes {
+            // 去重：只有触达去重步骤的记录才带 digest；按取数顺序“首条保留”
+            if let Some(digest) = outcome.digest {
+                if !seen.insert(digest) {
+                    *skipped.entry(Skip::Duplicate.reason()).or_insert(0) += 1;
+                    continue;
+                }
+            }
+            match (outcome.line, outcome.skip) {
+                (Some(line), _) => {
                     buf.push_str(&line);
                     buf.push('\n');
                     rows += 1;
                     rendered += 1;
                 }
-                Err(skip) => {
+                (None, Some(skip)) => {
                     *skipped.entry(skip.reason()).or_insert(0) += 1;
                 }
+                (None, None) => {}
             }
         }
 
@@ -202,72 +321,138 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
     tracing::info!(rows, skipped = skipped_total, "export finished");
 }
 
-/// 归一化 + 过滤单条记录，成功则返回一行 JSON（不含换行）。
-async fn render_one(
-    job: &Job,
-    item: &Value,
-    stores: &HashMap<String, Arc<AuditStore>>,
-    seen: &mut HashSet<[u8; 32]>,
-) -> Result<String, Skip> {
-    let id = item
-        .get("id")
-        .and_then(Value::as_i64)
-        .ok_or(Skip::Unparsable)?;
-    let shard = item
-        .get("shard")
-        .and_then(Value::as_str)
-        .unwrap_or("active");
-    let store = stores.get(shard).ok_or(Skip::NoPayload)?;
+/// 工作线程侧：把一条原始记录解压、解析、过滤、归一化、序列化。
+///
+/// 注意：去重判定不在这里做（需要按取数顺序“首条保留”），这里只负责算出
+/// 请求指纹 `digest` 交给串行阶段裁决。
+fn process_fetched(opts: &JobOptions, fetched: &Fetched) -> Outcome {
+    let rec = match fetched {
+        Fetched::Skip(s) => {
+            return Outcome {
+                line: None,
+                skip: Some(*s),
+                digest: None,
+            }
+        }
+        Fetched::Rec(rec) => rec.as_ref(),
+    };
 
-    let payload = load_payload_from(store, id).await.ok_or(Skip::NoPayload)?;
-    if payload.request.is_empty() && payload.response.is_empty() {
-        return Err(Skip::NoPayload);
+    let decode = |blob: &Option<Vec<u8>>| -> String {
+        blob.as_ref()
+            .and_then(|bytes| {
+                crate::db::payload::decompress(&rec.raw.codec, rec.raw.dict_id.as_deref(), bytes)
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    };
+    let request_s = decode(&rec.raw.request);
+    let response_s = decode(&rec.raw.response);
+    if request_s.is_empty() && response_s.is_empty() {
+        return Outcome {
+            line: None,
+            skip: Some(Skip::NoPayload),
+            digest: None,
+        };
     }
-    let request: Value = serde_json::from_str(&payload.request).map_err(|_| Skip::Unparsable)?;
-    let response: Value = serde_json::from_str(&payload.response).map_err(|_| Skip::Unparsable)?;
+    let request: Value = match serde_json::from_str(&request_s) {
+        Ok(v) => v,
+        Err(_) => {
+            return Outcome {
+                line: None,
+                skip: Some(Skip::Unparsable),
+                digest: None,
+            }
+        }
+    };
+    let response: Value = match serde_json::from_str(&response_s) {
+        Ok(v) => v,
+        Err(_) => {
+            return Outcome {
+                line: None,
+                skip: Some(Skip::Unparsable),
+                digest: None,
+            }
+        }
+    };
 
-    // ---- 质量过滤 ----
-    if let Some(fr) = item.get("finishReason").and_then(Value::as_str) {
+    // ---- 质量过滤（在去重之前，与原实现顺序一致）----
+    if let Some(fr) = rec.meta.get("finishReason").and_then(Value::as_str) {
         // `length` 单独归类：被 max_tokens 截断的样本几乎必然不适合训练
         if fr == "length" {
-            return Err(Skip::Truncated);
+            return Outcome {
+                line: None,
+                skip: Some(Skip::Truncated),
+                digest: None,
+            };
         }
-        if !job.opts.finish_reasons.is_empty() && !job.opts.finish_reasons.iter().any(|x| x == fr) {
-            return Err(Skip::FinishReason);
+        if !opts.finish_reasons.is_empty() && !opts.finish_reasons.iter().any(|x| x == fr) {
+            return Outcome {
+                line: None,
+                skip: Some(Skip::FinishReason),
+                digest: None,
+            };
         }
     }
-    let completion_tokens = item
+    let completion_tokens = rec
+        .meta
         .get("completionTokens")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    if completion_tokens < job.opts.min_tokens {
-        return Err(Skip::TooShort);
+    if completion_tokens < opts.min_tokens {
+        return Outcome {
+            line: None,
+            skip: Some(Skip::TooShort),
+            digest: None,
+        };
     }
-    // `max_tokens == 0` 表示不限制输出长度
-    if job.opts.max_tokens > 0 && completion_tokens > job.opts.max_tokens {
-        return Err(Skip::TooLongOutput);
+    if opts.max_tokens > 0 && completion_tokens > opts.max_tokens {
+        return Outcome {
+            line: None,
+            skip: Some(Skip::TooLongOutput),
+            digest: None,
+        };
     }
 
-    // ---- 去重（按请求体指纹；滚动重叠窗口内同一记录可能以两个 shard 出现）----
-    if job.opts.dedup {
+    // ---- 请求指纹（滚动重叠窗口内同一记录可能以两个 shard 出现）----
+    let digest = if opts.dedup {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(payload.request.as_bytes());
-        let digest: [u8; 32] = hasher.finalize().into();
-        if !seen.insert(digest) {
-            return Err(Skip::Duplicate);
-        }
-    }
+        hasher.update(request_s.as_bytes());
+        Some(hasher.finalize().into())
+    } else {
+        None
+    };
 
+    match build_line(opts, &rec.meta, &request, &response) {
+        Ok(line) => Outcome {
+            line: Some(line),
+            skip: None,
+            digest,
+        },
+        Err(skip) => Outcome {
+            line: None,
+            skip: Some(skip),
+            digest,
+        },
+    }
+}
+
+/// 归一化 + 截断 + 组装成一行 JSON（不含换行）。纯 CPU，无 IO。
+fn build_line(
+    opts: &JobOptions,
+    item: &Value,
+    request: &Value,
+    response: &Value,
+) -> Result<String, Skip> {
     // ---- 归一化 ----
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
     let adapted = adapt_with(
         kind,
-        &request,
-        &response,
+        request,
+        response,
         Options {
-            reasoning: job.opts.reasoning,
-            images: job.opts.images,
+            reasoning: opts.reasoning,
+            images: opts.images,
         },
     )?;
     let Adapted {
@@ -309,14 +494,14 @@ async fn render_one(
     let mut truncated = false;
 
     // `max_context_tokens == 0` 表示不限制：默认路径不截断、不丢样本
-    if job.opts.max_context_tokens > 0
-        && (ctx_tokens > job.opts.max_context_tokens
-            || estimate_tokens(&messages) > job.opts.max_context_tokens)
+    if opts.max_context_tokens > 0
+        && (ctx_tokens > opts.max_context_tokens
+            || estimate_tokens(&messages) > opts.max_context_tokens)
     {
-        let Some(policy) = job.opts.truncate_policy else {
+        let Some(policy) = opts.truncate_policy else {
             return Err(Skip::TooLong);
         };
-        let (trimmed, n) = truncate(messages, job.opts.max_context_tokens, policy);
+        let (trimmed, n) = truncate(messages, opts.max_context_tokens, policy);
         messages = trimmed;
         kept = n;
         truncated = true;
@@ -332,17 +517,17 @@ async fn render_one(
     let mut obj = serde_json::Map::new();
     obj.insert("messages".into(), Value::Array(messages));
     // tools 统一提到行顶层（三族接口都尝试；形状统一为 OpenAI function-tool）
-    if let Some(tools) = normalized_tools(&request, kind) {
+    if let Some(tools) = normalized_tools(request, kind) {
         obj.insert("tools".into(), tools);
     }
-    if job.opts.meta_inline {
+    if opts.meta_inline {
         obj.insert("_meta".into(), item.clone());
         obj.insert(
             "_export".into(),
             json!({
                 "truncated": truncated,
                 "truncatePolicy": if truncated {
-                    json!(match job.opts.truncate_policy {
+                    json!(match opts.truncate_policy {
                         Some(TruncatePolicy::KeepHeadTail) => "keep_head_tail",
                         Some(TruncatePolicy::KeepByBudget) => "keep_by_budget",
                         Some(TruncatePolicy::KeepLastTurns) | None => "keep_last_turns",
@@ -354,11 +539,11 @@ async fn render_one(
                 "ctxMessagesKept": kept,
                 "ctxTokens": ctx_tokens,
                 "images": item.get("imageCount").cloned().unwrap_or(json!(0)),
-                "reasoning": match job.opts.reasoning {
+                "reasoning": match opts.reasoning {
                     ReasoningMode::Keep => "keep",
                     ReasoningMode::Drop => "drop",
                 },
-                "imagesMode": match job.opts.images {
+                "imagesMode": match opts.images {
                     ImagesMode::Drop => "drop",
                     ImagesMode::Keep => "keep",
                 },
@@ -385,6 +570,227 @@ fn encode_chunk(enc: &mut Option<ZstdEncoder>, data: &[u8]) -> Vec<u8> {
                 return Vec::new();
             }
             std::mem::take(e.get_mut())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::payload::compress;
+    use crate::db::records::Record;
+    use crate::db::writer::{AuditItem, AuditPayload, AuditWriter, WriterConfig};
+    use std::time::Duration;
+
+    fn item(id: i64) -> AuditItem {
+        // 模拟真实记录：大 prompt（多轮）+ 带 reasoning 与 tool_calls 的回复
+        let request = format!(
+            "{{\"model\":\"m\",\"messages\":[\
+             {{\"role\":\"system\",\"content\":\"{sys}\"}},\
+             {{\"role\":\"user\",\"content\":\"{u}\"}},\
+             {{\"role\":\"assistant\",\"content\":\"{a}\",\"reasoning_content\":\"{r}\"}}]}}",
+            sys = "s".repeat(4000),
+            u = "u".repeat(90_000),
+            a = "a".repeat(2000),
+            r = "think ".repeat(2000),
+        );
+        let response =
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}]}";
+        let record = Record {
+            time: "2026-10-23 00:00:00.000000".to_string(),
+            time_ms: 1_792_700_000_000 + id,
+            ip: "127.0.0.1".to_string(),
+            method: Some("POST".to_string()),
+            endpoint: Some("/v1/chat/completions".to_string()),
+            model: "m".to_string(),
+            r#type: "chat.completions".to_string(),
+            backend: Some("b".to_string()),
+            session_id: None,
+            parent_session_id: None,
+            request_id: Some(format!("bench-{id}")),
+            session_affinity: None,
+            user_agent: None,
+            client_name: Some("bench".to_string()),
+            client_version: None,
+            api_key: None,
+            status: Some(200),
+            error: None,
+            retry_count: None,
+            finish_reason: Some("stop".to_string()),
+            latency_ms: Some(1.0),
+            ttft_ms: None,
+            upstream_ms: None,
+            stream_ms: None,
+            completion_tokens: 100,
+            prompt_tokens: 30_000,
+            total_tokens: 30_100,
+            tool: false,
+            multimodal: false,
+            request_bytes: request.len() as i64,
+            response_bytes: response.len() as i64,
+            prompt_bytes: 0,
+            request_tail_bytes: 0,
+            answer_bytes: 0,
+            message_count: 3,
+            system_count: 1,
+            tool_count: 0,
+            assistant_count: 1,
+            tool_result_count: 0,
+            image_count: 0,
+            prompt: "p".repeat(200),
+            request_tail: "t".repeat(200),
+            answer: "done".to_string(),
+            tool_names: String::new(),
+        };
+        AuditItem {
+            record,
+            payload: Some(AuditPayload {
+                request: compress(request.as_bytes()),
+                response: compress(response.as_bytes()),
+                headers: compress(b"{}"),
+            }),
+        }
+    }
+
+    /// 用给定线程数把一批已取数的记录归一化，返回 (成功行, 行内容 sha 汇总, 耗时)。
+    fn run_batch(recs: &[Fetched], workers: usize) -> (usize, u64, Duration) {
+        let opts = JobOptions {
+            meta_inline: true,
+            truncate_policy: Some(TruncatePolicy::KeepLastTurns),
+            max_context_tokens: 160_000,
+            finish_reasons: vec!["stop".to_string()],
+            min_tokens: 8,
+            max_tokens: 0,
+            dedup: false,
+            reasoning: ReasoningMode::Keep,
+            images: ImagesMode::Drop,
+            compress_zstd: false,
+            page_limit: 500,
+            workers,
+            throttle: ThrottleConfig::default(),
+        };
+        let pool = (workers > 1).then(|| {
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .unwrap(),
+            )
+        });
+        let started = Instant::now();
+        let outcomes: Vec<Outcome> = match pool.as_deref() {
+            Some(p) => p.install(|| recs.par_iter().map(|f| process_fetched(&opts, f)).collect()),
+            None => recs.iter().map(|f| process_fetched(&opts, f)).collect(),
+        };
+        let elapsed = started.elapsed();
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let mut ok = 0usize;
+        for o in &outcomes {
+            if let Some(line) = &o.line {
+                // 顺序与单线程一致（par_iter 保序），可逐字节比对
+                h.update(line.as_bytes());
+                h.update(b"\n");
+                ok += 1;
+            }
+        }
+        let digest = u64::from_le_bytes(h.finalize()[..8].try_into().unwrap());
+        (ok, digest, elapsed)
+    }
+
+    /// 真实流水线：seed 一个临时库 → 串行 DB 读+解压+归一化，对比不同线程数的吞吐，
+    /// 并校验“多线程产物与单线程逐字节一致”。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_normalization_speedup_and_equivalence() {
+        const N: i64 = 600;
+        let path = std::env::temp_dir().join(format!(
+            "qq-export-bench-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = AuditStore::open(&path, false, Duration::from_secs(30))
+            .await
+            .expect("open store");
+        let writer = AuditWriter::start(
+            store.clone(),
+            WriterConfig {
+                batch_size: 200,
+                flush_interval: Duration::from_millis(5),
+                queue_capacity: N as usize,
+                enqueue_timeout: Duration::from_secs(60),
+                max_attempts: 3,
+            },
+        )
+        .await
+        .expect("writer");
+        for id in 0..N {
+            assert!(writer.enqueue(item(id)).await);
+        }
+        writer.flush().await.expect("flush");
+
+        // 取数（模拟导出阶段一：串行 DB 读），构造 Fetched
+        let mut recs: Vec<Fetched> = Vec::new();
+        for id in 0..N {
+            let row = store
+                .query_one(
+                    "SELECT id FROM records WHERE id = ?",
+                    vec![crate::db::engine::Value::Integer(id + 1)],
+                )
+                .await
+                .expect("query");
+            let rid = row.map(|r| r.get_i64(0).unwrap_or(0)).unwrap_or(0);
+            let raw = load_raw_payload_from(&store, rid).await.expect("raw");
+            let meta_row = store
+                .query_one(
+                    "SELECT type, promptTokens, completionTokens, finishReason, imageCount FROM records WHERE id = ?",
+                    vec![crate::db::engine::Value::Integer(rid)],
+                )
+                .await
+                .expect("meta");
+            let meta = match meta_row {
+                Some(r) => json!({
+                    "id": rid,
+                    "type": r.get_str(0).unwrap_or_default(),
+                    "promptTokens": r.get_i64(1).unwrap_or(0),
+                    "completionTokens": r.get_i64(2).unwrap_or(0),
+                    "finishReason": r.get_opt_str(3).ok().flatten(),
+                    "imageCount": r.get_i64(4).unwrap_or(0),
+                }),
+                None => json!({}),
+            };
+            recs.push(Fetched::Rec(Box::new(FetchedRecord { meta, raw })));
+        }
+        assert_eq!(recs.len(), N as usize);
+
+        // 预热一次（JIT / 缓存），再计时
+        let _ = run_batch(&recs, 1);
+        let (ok1, d1, t1) = run_batch(&recs, 1);
+        let _ = run_batch(&recs, 4);
+        let (ok4, d4, t4) = run_batch(&recs, 4);
+        let (ok8, d8, t8) = run_batch(&recs, 8);
+
+        let r1 = N as f64 / t1.as_secs_f64();
+        let r4 = N as f64 / t4.as_secs_f64();
+        let r8 = N as f64 / t8.as_secs_f64();
+        eprintln!(
+            "rows={N} serial: {:.0} rows/s ({:?}) | 4w: {:.0} rows/s ({:?}) x{:.1} | 8w: {:.0} rows/s ({:?}) x{:.1}",
+            r1, t1, r4, t4, r4 / r1, r8, t8, r8 / r1
+        );
+        // 一致性：多线程产物必须与单线程逐字节一致
+        assert_eq!(ok1, ok4);
+        assert_eq!(ok1, ok8);
+        assert_eq!(d1, d4, "4 线程产物与单线程不一致");
+        assert_eq!(d1, d8, "8 线程产物与单线程不一致");
+        // 速度：多核环境应明显更快（保守断言 >1.3x，避免 CI 单核机器抖动）
+        if std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            >= 4
+        {
+            assert!(r4 > r1 * 1.3, "4 线程未提速：{r1:.0} -> {r4:.0} rows/s");
         }
     }
 }

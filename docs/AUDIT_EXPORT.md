@@ -379,6 +379,7 @@ Content-Disposition: attachment; filename="sft-20261209-7f3a1c.jsonl"   # downlo
 | 并发导出 | **1** | 第二个请求返回 `409 export_in_progress` |
 | 速率 | 平稳运行时上限 **1 GiB/s**（远高于存储能力，实际不介入）；降速下限 256 KiB/s | 令牌桶 + 水位降速。高上限下限速器基本不生效，**真正的保护是写队列水位** |
 | 隔离 | 独立只读连接池 + 专用线程/运行时 | 不占用 dashboard 的 8 个 reader permit；CPU 不在主 runtime |
+| 归一化并行 | 内部 rayon 线程池，默认 `min(核数, 8)` | **DB 读与网络发送仍单线程串行**，只把「解压 + 解析 + 归一化 + 序列化」这段纯 CPU 扇出到工作线程；线程数可用环境变量 `QQ_EXPORT_WORKERS` 覆盖。线程池属于导出专用进程内的独立线程，不占主转发 worker；实测 8 线程较单线程提速约 4.6×，且产物逐字节一致 |
 | 事务 | 一页一短事务 | **禁止长读快照**（WAL 下会阻塞 checkpoint，拖慢写入） |
 | 热区 | 默认 `to ≤ now-2h` | 不冲刷 active 库页缓存 |
 | 断开 | 客户端断开即终止 | 生产者检测到 channel 关闭立即退出，不继续扫库 |
@@ -391,7 +392,7 @@ Content-Disposition: attachment; filename="sft-20261209-7f3a1c.jsonl"   # downlo
 
 | 资源 | 独立 runtime 是否隔离 | 说明 |
 |---|---|---|
-| CPU / tokio 调度 | ✅ | 解压、序列化、游标循环都不占主 runtime 的 worker |
+| CPU / tokio 调度 | ✅ | 解压、序列化、归一化（rayon 线程池）、游标循环都不占主 runtime 的 worker；多线程只加速归一化，DB 读与网络写仍串行 |
 | 内存 | ✅ | 有界 channel + 一页一缓冲，导出再多也不影响服务堆用量 |
 | DB 读连接 | ✅ | 独立只读 `AuditStore`，不占 dashboard 的 8 个 reader permit；且写路径用的是 `AuditStore.write` 的**独立连接**，本就与 reader pool 无关 |
 | 磁盘 IO | ❌ | 同一块盘（或同一条 NFS），读带宽与 fsync 竞争 |

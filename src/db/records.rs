@@ -264,6 +264,39 @@ pub struct StoredPayload {
     pub headers: String,
 }
 
+/// 未解压的原始正文（导出多线程场景：DB 读串行取出压缩字节，解压/解析交给工作线程，
+/// 避免把 CPU 密集的解压放进持有 DB 连接的串行路径）。
+#[derive(Debug, Default)]
+pub struct RawPayload {
+    pub codec: String,
+    pub dict_id: Option<String>,
+    pub request: Option<Vec<u8>>,
+    pub response: Option<Vec<u8>>,
+}
+
+/// 在指定库上**只读取压缩字节、不解压**（供导出扇出到工作线程后再解压）。
+pub async fn load_raw_payload_from(store: &AuditStore, record_id: i64) -> Option<RawPayload> {
+    let row = store
+        .query_one(
+            "SELECT codec, dict_id, request, response FROM payloads WHERE record_id = ?",
+            vec![DbValue::Integer(record_id)],
+        )
+        .await
+        .ok()??;
+
+    let codec = row.get_str(0).ok()?.to_string();
+    let dict_id = row.get_opt_str(1).ok()?.map(str::to_string);
+    let request = row.get_opt_blob(2).ok().flatten().map(|b| b.to_vec());
+    let response = row.get_opt_blob(3).ok().flatten().map(|b| b.to_vec());
+
+    Some(RawPayload {
+        codec,
+        dict_id,
+        request,
+        response,
+    })
+}
+
 pub async fn load_payload(app_state: &Arc<AppState>, record_id: i64) -> Option<StoredPayload> {
     let store = app_state.active_db().await?;
     load_payload_from(&store, record_id).await

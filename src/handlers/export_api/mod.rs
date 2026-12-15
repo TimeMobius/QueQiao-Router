@@ -452,6 +452,7 @@ async fn prepare(app: &Arc<AppState>, p: ExportParams) -> Result<Prepared, Respo
                 images: images_mode,
                 compress_zstd,
                 page_limit: limit,
+                workers: 0, // 自动（min(核数,8)，可用 QQ_EXPORT_WORKERS 覆盖）
                 throttle: ThrottleConfig::default(),
             },
             writer: app.audit_writer.clone(),
