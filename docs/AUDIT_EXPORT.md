@@ -98,7 +98,7 @@ GET /dashboard/api/records/export
 | `max_tokens` | int | **`0`（不限制）** | 本次生成回复的**上限**（按 `completionTokens`）。`0` = 不限制 |
 | `dedup` | `prompt_sha256` \| `none` | `prompt_sha256` | 去重键 |
 | `images` | `drop` \| `keep` | `drop` | `drop` = **整轮丢弃**：含图片（结构化 part 或字符串内 `data:image/…`、超长 base64）的那个 `user` 及其后续 `assistant`/`tool`，直到下一个 `user` 之前全部删除；若被删的正是最终问答轮 → 整条样本跳过（`image_turn_dropped`）。`keep` = 完整保留全部多模态数据 |
-| `reasoning` | `keep` \| `drop` | `keep` | 思考内容处理方式：`keep` = 统一保留到 `reasoning_content`（把老 vLLM 的 `reasoning` 字段也并入该字段，原样保留，不污染 `content`）；`drop` = 丢弃 |
+| `reasoning` | `keep` \| `drop` | `keep` | 思考内容处理方式：`keep` = 统一保留到 `reasoning`（把旧 `reasoning_content` 迁移到该字段，原样保留，不污染 `content`）；`drop` = 丢弃 |
 | `compress` | `none` \| `zstd` | `none` | 决定**产物的字节形态**（不是链路优化），详见 §3.4 |
 | `allow_recent` | `0` \| `1` | `0` | 允许 `to > now-2h`（仅供排障，生产勿用） |
 | `download` | `0` \| `1` | `1` | `1` 时加 `Content-Disposition: attachment`，浏览器原生落盘 |
@@ -148,7 +148,7 @@ N 不是固定轮数，而是**由 token 预算反推出来的结果**：同样 
 
 实测对照：100 字中文 Qwen/DeepSeek 实为 49 token，估算 50 token，误差约 2%。
 
-估算还计入 `reasoning_content`、`tool_calls[].function.arguments` 以及每条消息的固定开销。
+估算还计入 `reasoning`、`tool_calls[].function.arguments` 以及每条消息的固定开销。
 
 > **已知偏差**：xiaoke 系列按 1.0 tok/字 逐字切分，在上述基准下会被低估约一倍。
 > 这是有意接受的——`max_context_tokens` 是**粗粒度体积阀门**，不保证精确 token 数；
@@ -254,14 +254,14 @@ Content-Disposition: attachment; filename="sft-20261209-7f3a1c.jsonl"   # downlo
   {"role":"assistant","content":null,"tool_calls":[
     {"id":"call_01","type":"function","function":{"name":"shell","arguments":"{\"command\":\"ls\"}"}}]},
   {"role":"tool","tool_call_id":"call_01","content":"…"},
-  {"role":"assistant","content":"…","reasoning_content":"…"}],
+  {"role":"assistant","content":"…","reasoning":"…"}],
  "tools":[…]}
 ```
 
 约定（详见 `reports/sft-export-samples/README.md`）：
 
 - **角色统一**：`developer` 一律归一化为 `system`（三族接口都可能有 `developer`）。
-- `reasoning_content` 默认独立字段，**不并入 `content`**；老 vLLM 的 `reasoning` 字段也统一并入 `reasoning_content`。可用 `reasoning=drop` 丢弃思考。
+- `reasoning` 默认独立字段，**不并入 `content`**；旧 `reasoning_content` 会统一迁移到 `reasoning`。可用 `reasoning=drop` 丢弃思考。
 - `tool_calls[].function.arguments` 是 **JSON 字符串**；anthropic 的 `tool_use.input`（对象）由服务端 `to_string`。
 - **`tool` 消息的 `content` 统一为字符串**（数组/对象会打平成文本）；仅当 `images=keep` 且确有图片时保留多模态数组。
 - `content=null` 且带 `tool_calls` 合法；`content=null` 且无 `tool_calls` 的 assistant 消息不合法（该条进 skipped）。
@@ -329,7 +329,7 @@ Content-Disposition: attachment; filename="sft-20261209-7f3a1c.jsonl"   # downlo
 - 规避有损默认值：alpaca 会丢工具调用/思维链/多轮（`tool_calls_dropped` 等），这种取舍应由数据使用方决定，不该由网关替它决定；
 - 下游改投影策略不需要重新导出 4GB 数据。
 
-投影时的已知损失（下游需自行接受）：`tool_calls` 无处安放、`reasoning_content` 无处安放、多轮只能压成 `history`、图片只能丢。
+投影时的已知损失（下游需自行接受）：`tool_calls` 无处安放、`reasoning` 无处安放、多轮只能压成 `history`、图片只能丢。
 
 ---
 

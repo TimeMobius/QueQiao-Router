@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use crate::app_error::audit_db_unavailable;
 use crate::db::engine::DbError;
-use crate::db::records::load_payload_from;
+use crate::db::records::{load_payload_from, load_raw_payloads_from};
 use crate::db::records_query::{query_records_active, ListParams};
 use crate::db::session_fingerprint::fingerprint_cached;
 use crate::db::store::AuditStore;
@@ -117,8 +117,10 @@ async fn group_by_fingerprint(
     let scanned = rows.len();
     let mut groups: HashMap<String, Vec<JsonValue>> = HashMap::new();
     let mut unassigned = 0usize;
+    let mut candidates = Vec::new();
+    let mut ids = Vec::new();
 
-    for mut item in rows {
+    for item in rows {
         let Some(id) = item.get("id").and_then(JsonValue::as_i64) else {
             unassigned += 1;
             continue;
@@ -128,11 +130,29 @@ async fn group_by_fingerprint(
         if item.get("sessionId").and_then(JsonValue::as_str).is_some() {
             continue;
         }
-        let Some(payload) = load_payload_from(active, id).await else {
+        ids.push(id);
+        candidates.push((id, item));
+    }
+
+    // 扫描上限 2000 条，按 payload helper 的批大小分几次顺序查，不再每条开一次 DB query。
+    let mut payloads = load_raw_payloads_from(active, &ids).await?;
+    for (id, mut item) in candidates {
+        let Some(raw) = payloads.remove(&id) else {
             unassigned += 1;
             continue;
         };
-        let Ok(body) = serde_json::from_str::<JsonValue>(&payload.request) else {
+        let Some(request) = raw
+            .request
+            .as_deref()
+            .and_then(|bytes| {
+                crate::db::payload::decompress(&raw.codec, raw.dict_id.as_deref(), bytes)
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
+            unassigned += 1;
+            continue;
+        };
+        let Ok(body) = serde_json::from_str::<JsonValue>(&request) else {
             unassigned += 1;
             continue;
         };

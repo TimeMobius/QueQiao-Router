@@ -5,7 +5,7 @@
 //!
 //! 原则：
 //! - 未知 block **不静默丢弃**，一律记入 `warnings`；
-//! - `reasoning` / `thinking` 独立成 `reasoning_content`，绝不并入 `content`；
+//! - `reasoning` / `reasoning_content` / `thinking` 统一到 `reasoning`，绝不并入 `content`；
 //! - 工具参数统一为 JSON **字符串**（anthropic 的 `tool_use.input` 是对象）。
 
 use serde_json::{json, Map, Value};
@@ -73,10 +73,10 @@ impl Skip {
     }
 }
 
-/// `reasoning_content` 的处理方式（导出专属参数 `reasoning`）。
+/// 规范思考字段为 `reasoning`；query 参数 `reasoning` 控制 keep/drop。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReasoningMode {
-    /// 统一保留到 `reasoning_content`（把老 vLLM 的 `reasoning` 也并入），不污染 `content`。
+    /// 统一保留到 `reasoning`（把旧 `reasoning_content` 迁移过来），不污染 `content`。
     Keep,
     /// 丢弃思考内容，不写入任何字段。
     Drop,
@@ -172,7 +172,7 @@ fn chat(request: &Value, response: &Value) -> Result<Adapted, Skip> {
     Ok(out)
 }
 
-/// 规范 assistant 消息：`reasoning` / `reasoning_content` 都保留，交给 post_process 统一并入 `reasoning_content`。
+/// 规范 assistant 消息：新旧 reasoning 字段暂存，交给 post_process 统一输出 `reasoning`。
 fn normalize_chat_assistant(raw: &Value, out: &mut Adapted) -> Value {
     let content = raw.get("content").cloned().unwrap_or(Value::Null);
     let mut msg = Map::new();
@@ -183,21 +183,25 @@ fn normalize_chat_assistant(raw: &Value, out: &mut Adapted) -> Value {
             msg.insert("tool_calls".into(), Value::Array(tc.clone()));
         }
     }
-    if let Some(rc) = raw
-        .get("reasoning_content")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        msg.insert("reasoning_content".into(), json!(rc));
-    }
-    // 兼容老 vLLM：只带 `reasoning` 字段时原样保留，post_process 会并入 reasoning_content
-    if let Some(r) = raw
+    let current_reasoning = raw
         .get("reasoning")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        msg.insert("reasoning".into(), json!(r));
-        out.warn("reasoning_mapped_to_reasoning_content");
+        .filter(|s| !s.is_empty());
+    let legacy_reasoning = raw
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let reasoning = match (current_reasoning, legacy_reasoning) {
+        (Some(current), Some(legacy)) if current != legacy => Some(format!("{current}\n{legacy}")),
+        (Some(current), _) => Some(current.to_string()),
+        (None, Some(legacy)) => Some(legacy.to_string()),
+        (None, None) => None,
+    };
+    if let Some(reasoning) = reasoning {
+        msg.insert("reasoning".into(), json!(reasoning));
+    }
+    if legacy_reasoning.is_some() {
+        out.warn("reasoning_content_normalized_to_reasoning");
     }
     Value::Object(msg)
 }
@@ -261,7 +265,7 @@ fn anthropic_assistant(blocks: &[Value], out: &mut Adapted, response: &Value) ->
             Some("thinking") => {
                 if let Some(t) = b.get("thinking").and_then(Value::as_str) {
                     reasoning = Some(t.to_string());
-                    out.warn("thinking_mapped_to_reasoning_content");
+                    out.warn("thinking_normalized_to_reasoning");
                 }
             }
             Some("tool_use") => tool_calls.push(json!({
@@ -293,7 +297,7 @@ fn anthropic_assistant(blocks: &[Value], out: &mut Adapted, response: &Value) ->
         msg.insert("tool_calls".into(), Value::Array(tool_calls));
     }
     if let Some(r) = reasoning {
-        msg.insert("reasoning_content".into(), json!(r));
+        msg.insert("reasoning".into(), json!(r));
     }
     let stop = response
         .get("stop_reason")
@@ -538,6 +542,7 @@ fn normalize_responses_parts(content: &Value, adapted: &mut Adapted) -> Value {
 
 fn responses_assistant(output: &[Value], out: &mut Adapted) -> Value {
     let mut texts: Vec<String> = Vec::new();
+    let mut reasoning: Vec<String> = Vec::new();
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut has_encrypted = false;
 
@@ -568,6 +573,15 @@ fn responses_assistant(output: &[Value], out: &mut Adapted) -> Value {
                 }
             })),
             Some("reasoning") => {
+                if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+                    for part in summary {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            if !text.is_empty() {
+                                reasoning.push(text.to_string());
+                            }
+                        }
+                    }
+                }
                 if item.get("encrypted_content").is_some() {
                     has_encrypted = true;
                 }
@@ -591,6 +605,9 @@ fn responses_assistant(output: &[Value], out: &mut Adapted) -> Value {
     );
     if !tool_calls.is_empty() {
         msg.insert("tool_calls".into(), Value::Array(tool_calls));
+    }
+    if !reasoning.is_empty() {
+        msg.insert("reasoning".into(), json!(reasoning.join("\n")));
     }
     Value::Object(msg)
 }
@@ -855,48 +872,42 @@ fn post_process(out: &mut Adapted, opts: Options) -> Result<(), Skip> {
         }
     }
 
-    // 4) reasoning_content：Keep=统一保留（含把 reasoning 并入）/ Drop=丢弃
+    // 4) reasoning：规范输出使用 reasoning；旧字段 reasoning_content 迁移过来。
     match opts.reasoning {
         ReasoningMode::Keep => {
             for m in out.messages.iter_mut() {
                 let Some(obj) = m.as_object_mut() else {
                     continue;
                 };
-                let rc = obj
-                    .get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let reason = obj
+                let current = obj
                     .get("reasoning")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                // 统一字段：既没有 reasoning_content 就用 reasoning 顶上；
-                // 两者都有且不同时，把 reasoning 也并入（拼接保留全部思考内容）。
-                let unified = match (rc, reason) {
-                    (Some(rc), Some(r)) => {
-                        if r == rc {
-                            rc
-                        } else {
-                            format!("{rc}\n{r}")
-                        }
+                let legacy = obj
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let unified = match (current, legacy) {
+                    (Some(current), Some(legacy)) if current != legacy => {
+                        format!("{current}\n{legacy}")
                     }
-                    (Some(rc), None) => rc,
-                    (None, Some(r)) => r,
+                    (Some(current), _) => current,
+                    (None, Some(legacy)) => legacy,
                     (None, None) => String::new(),
                 };
                 if !unified.is_empty() {
-                    obj.insert("reasoning_content".into(), json!(unified));
+                    obj.insert("reasoning".into(), json!(unified));
                 }
-                obj.remove("reasoning");
+                obj.remove("reasoning_content");
             }
         }
         ReasoningMode::Drop => {
             for m in out.messages.iter_mut() {
                 if let Some(obj) = m.as_object_mut() {
-                    obj.remove("reasoning_content");
                     obj.remove("reasoning");
+                    obj.remove("reasoning_content");
                 }
             }
         }
@@ -954,14 +965,18 @@ pub(crate) fn estimate_text_tokens(text: &str) -> i64 {
     acc.ceil() as i64
 }
 
-/// 估算整组消息的 token 数，包含 `tools` 与 `reasoning_content` 的体积。
+/// 估算整组消息的 token 数，包含 `tools` 与 `reasoning` 的体积。
 pub(crate) fn estimate_tokens(messages: &[Value]) -> i64 {
     let mut total = 0i64;
     for m in messages {
         if let Some(c) = m.get("content") {
             total = total.saturating_add(estimate_value_tokens(c));
         }
-        if let Some(r) = m.get("reasoning_content").and_then(Value::as_str) {
+        if let Some(r) = m
+            .get("reasoning")
+            .or_else(|| m.get("reasoning_content"))
+            .and_then(Value::as_str)
+        {
             total = total.saturating_add(estimate_text_tokens(r));
         }
         if let Some(tc) = m.get("tool_calls").and_then(Value::as_array) {
@@ -1180,11 +1195,11 @@ mod tests {
         }}]});
         let a = adapt("chat.completions", &req, &resp).unwrap();
         assert_eq!(a.messages.len(), 2);
-        assert_eq!(a.messages[1]["reasoning_content"], json!("think"));
+        assert_eq!(a.messages[1]["reasoning"], json!("think"));
         assert_eq!(a.messages[1]["tool_calls"][0]["id"], json!("c1"));
-        assert!(a
+        assert!(!a
             .warnings
-            .contains(&"reasoning_mapped_to_reasoning_content".to_string()));
+            .contains(&"reasoning_field_normalized".to_string()));
         // 绝不把 reasoning 混进 content
         assert_eq!(a.messages[1]["content"], json!("ok"));
     }
@@ -1265,6 +1280,22 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "c9", "content": "42"})
         );
         assert_eq!(a.messages[2]["tool_calls"][0]["id"], json!("c10"));
+    }
+
+    #[test]
+    fn responses_reasoning_summary_is_exported_as_reasoning() {
+        let resp = json!({"output": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "think"}]},
+            {"type": "message", "content": [{"type": "output_text", "text": "hello"}]}
+        ]});
+        let a = adapt("responses", &json!({"input": "hi"}), &resp).unwrap();
+        assert_eq!(a.messages.last().unwrap()["reasoning"], json!("think"));
+        assert!(a
+            .messages
+            .last()
+            .unwrap()
+            .get("reasoning_content")
+            .is_none());
     }
 
     #[test]
@@ -1502,13 +1533,13 @@ mod tests {
             },
         )
         .unwrap();
-        // reasoning_content 与 reasoning 都并入 reasoning_content 原样保留
-        let rc = keep.messages[1]["reasoning_content"].as_str().unwrap();
-        assert!(rc.contains("rc") && rc.contains("legacy"), "实际 {rc}");
+        // 新字段 reasoning 是规范输出，旧 reasoning_content 会并入其中
+        let reasoning = keep.messages[1]["reasoning"].as_str().unwrap();
         assert!(
-            keep.messages[1].get("reasoning").is_none(),
-            "reasoning 字段应被并走"
+            reasoning.contains("rc") && reasoning.contains("legacy"),
+            "实际 {reasoning}"
         );
+        assert!(keep.messages[1].get("reasoning_content").is_none());
         assert_eq!(
             keep.messages[1]["content"],
             json!("answer"),
@@ -1531,8 +1562,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_vllm_reasoning_field_is_preserved_when_only_reasoning() {
-        // 老 vLLM 只返回 reasoning 字段（无 reasoning_content）
+    fn legacy_reasoning_content_is_migrated_to_reasoning() {
+        // 旧记录只带 reasoning 字段时保持 reasoning
         let req = json!({"messages": [{"role": "user", "content": "hi"}]});
         let resp = json!({"choices": [{"message": {
             "role": "assistant", "content": "answer", "reasoning": "old-think"
@@ -1547,8 +1578,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(a.messages[1]["reasoning_content"], json!("old-think"));
-        assert!(a.messages[1].get("reasoning").is_none());
+        assert_eq!(a.messages[1]["reasoning"], json!("old-think"));
+        assert!(a.messages[1].get("reasoning_content").is_none());
         assert_eq!(a.messages[1]["content"], json!("answer"));
     }
 

@@ -333,7 +333,7 @@ async fn prepare(app: &Arc<AppState>, p: ExportParams) -> Result<Prepared, Respo
         }
     };
     let reasoning_mode = match p.reasoning.as_deref() {
-        // 默认 keep：思考统一留在 reasoning_content（含老 vLLM 的 reasoning），不污染 content
+        // 默认 keep：思考统一留在 reasoning（含旧 reasoning_content），不污染 content
         None | Some("keep") => ReasoningMode::Keep,
         Some("drop") => ReasoningMode::Drop,
         Some(other) => {

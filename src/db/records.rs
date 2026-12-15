@@ -266,7 +266,7 @@ pub struct StoredPayload {
 
 /// 未解压的原始正文（导出多线程场景：DB 读串行取出压缩字节，解压/解析交给工作线程，
 /// 避免把 CPU 密集的解压放进持有 DB 连接的串行路径）。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RawPayload {
     pub codec: String,
     pub dict_id: Option<String>,
@@ -274,27 +274,60 @@ pub struct RawPayload {
     pub response: Option<Vec<u8>>,
 }
 
-/// 在指定库上**只读取压缩字节、不解压**（供导出扇出到工作线程后再解压）。
+const PAYLOAD_BATCH_IDS: usize = 400;
+
+/// 在指定库上批量读取压缩正文，不解压。读取仍通过单个 reader/query 串行进行，
+/// 每个 SQL 最多 400 个 id，避免逐记录获取连接和执行查询。
+pub async fn load_raw_payloads_from(
+    store: &AuditStore,
+    record_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, RawPayload>, DbError> {
+    let mut result = std::collections::HashMap::with_capacity(record_ids.len());
+    let mut ids = record_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+
+    for batch in ids.chunks(PAYLOAD_BATCH_IDS) {
+        if batch.is_empty() {
+            continue;
+        }
+        let marks = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT record_id, codec, dict_id, request, response FROM payloads WHERE record_id IN ({marks})"
+        );
+        let params = batch.iter().copied().map(DbValue::Integer).collect();
+        for row in store.query(&sql, params).await? {
+            let Ok(id) = row.get_i64(0) else {
+                continue;
+            };
+            let Ok(codec) = row.get_str(1) else {
+                continue;
+            };
+            let dict_id = row.get_opt_str(2).ok().flatten().map(str::to_string);
+            let request = row.get_opt_blob(3).ok().flatten().map(|b| b.to_vec());
+            let response = row.get_opt_blob(4).ok().flatten().map(|b| b.to_vec());
+            result.insert(
+                id,
+                RawPayload {
+                    codec: codec.to_string(),
+                    dict_id,
+                    request,
+                    response,
+                },
+            );
+        }
+    }
+    Ok(result)
+}
+
+/// Compatibility wrapper for single-record callers.
 pub async fn load_raw_payload_from(store: &AuditStore, record_id: i64) -> Option<RawPayload> {
-    let row = store
-        .query_one(
-            "SELECT codec, dict_id, request, response FROM payloads WHERE record_id = ?",
-            vec![DbValue::Integer(record_id)],
-        )
+    load_raw_payloads_from(store, &[record_id])
         .await
-        .ok()??;
-
-    let codec = row.get_str(0).ok()?.to_string();
-    let dict_id = row.get_opt_str(1).ok()?.map(str::to_string);
-    let request = row.get_opt_blob(2).ok().flatten().map(|b| b.to_vec());
-    let response = row.get_opt_blob(3).ok().flatten().map(|b| b.to_vec());
-
-    Some(RawPayload {
-        codec,
-        dict_id,
-        request,
-        response,
-    })
+        .ok()?
+        .remove(&record_id)
 }
 
 pub async fn load_payload(app_state: &Arc<AppState>, record_id: i64) -> Option<StoredPayload> {

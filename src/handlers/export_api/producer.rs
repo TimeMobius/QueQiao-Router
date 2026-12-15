@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::db::records::{load_raw_payload_from, RawPayload};
+use crate::db::records::{load_raw_payloads_from, RawPayload};
 use crate::db::records_query::{query_records_multi_opts, ListParams, ShardInput};
 use crate::db::store::AuditStore;
 use crate::db::writer::AuditWriter;
@@ -47,7 +47,7 @@ pub(crate) struct JobOptions {
     pub min_tokens: i64,
     pub max_tokens: i64,
     pub dedup: bool,
-    /// `reasoning_content` 处理方式。
+    /// 规范字段 `reasoning` 的 keep/drop 方式。
     pub reasoning: ReasoningMode,
     /// 图片处理方式。
     pub images: ImagesMode,
@@ -206,31 +206,59 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
             break;
         }
 
-        // ── 阶段一：DB 读（串行）────────────────────────────────────────
-        // 仅取压缩字节，不解压；解压交给下面的工作线程。这样持有 DB 连接的
-        // 时刻只包含「查询 + 拷贝字节」，不包含 CPU 密集的 zstd 解压。
-        let mut fetched: Vec<Fetched> = Vec::with_capacity(items.len());
-        for item in &items {
+        // ── 阶段一：DB 读（串行批量读取）────────────────────────────────
+        // 每个 shard 每批最多发起 ceil(行数/400) 次查询，而不是逐条 query_one；
+        // 不并发读库，也不解压。工作线程只处理已取回的压缩字节。
+        let mut fetched_slots: Vec<Option<Fetched>> = (0..items.len()).map(|_| None).collect();
+        let mut ids_by_shard: HashMap<String, Vec<(usize, i64)>> = HashMap::new();
+        for (index, item) in items.iter().enumerate() {
             let Some(id) = item.get("id").and_then(Value::as_i64) else {
-                fetched.push(Fetched::Skip(Skip::Unparsable));
+                fetched_slots[index] = Some(Fetched::Skip(Skip::Unparsable));
                 continue;
             };
             let shard = item
                 .get("shard")
                 .and_then(Value::as_str)
                 .unwrap_or("active");
-            let Some(store) = stores.get(shard) else {
-                fetched.push(Fetched::Skip(Skip::NoPayload));
+            if !stores.contains_key(shard) {
+                fetched_slots[index] = Some(Fetched::Skip(Skip::NoPayload));
+                continue;
+            }
+            ids_by_shard
+                .entry(shard.to_string())
+                .or_default()
+                .push((index, id));
+        }
+        for (shard, indexed_ids) in ids_by_shard {
+            let Some(store) = stores.get(&shard) else {
                 continue;
             };
-            match load_raw_payload_from(store, id).await {
-                Some(raw) => fetched.push(Fetched::Rec(Box::new(FetchedRecord {
-                    meta: item.clone(),
-                    raw,
-                }))),
-                None => fetched.push(Fetched::Skip(Skip::NoPayload)),
+            let ids: Vec<i64> = indexed_ids.iter().map(|(_, id)| *id).collect();
+            match load_raw_payloads_from(store, &ids).await {
+                Ok(payloads) => {
+                    for (index, id) in indexed_ids {
+                        let fetched = match payloads.get(&id).cloned() {
+                            Some(raw) => Fetched::Rec(Box::new(FetchedRecord {
+                                meta: items[index].clone(),
+                                raw,
+                            })),
+                            None => Fetched::Skip(Skip::NoPayload),
+                        };
+                        fetched_slots[index] = Some(fetched);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, shard, "export payload batch query failed");
+                    for (index, _) in indexed_ids {
+                        fetched_slots[index] = Some(Fetched::Skip(Skip::NoPayload));
+                    }
+                }
             }
         }
+        let fetched: Vec<Fetched> = fetched_slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or(Fetched::Skip(Skip::NoPayload)))
+            .collect();
 
         // ── 阶段二：解压 + 归一化 + 序列化（并行，纯 CPU）───────────────
         let opts = &job.opts;
@@ -472,7 +500,7 @@ fn build_line(
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
         let no_reasoning = m
-            .get("reasoning_content")
+            .get("reasoning")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty);
         no_text && has_tools && no_reasoning
@@ -578,7 +606,7 @@ fn encode_chunk(enc: &mut Option<ZstdEncoder>, data: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::db::payload::compress;
-    use crate::db::records::Record;
+    use crate::db::records::{load_raw_payload_from, Record};
     use crate::db::writer::{AuditItem, AuditPayload, AuditWriter, WriterConfig};
     use std::time::Duration;
 
@@ -588,7 +616,7 @@ mod tests {
             "{{\"model\":\"m\",\"messages\":[\
              {{\"role\":\"system\",\"content\":\"{sys}\"}},\
              {{\"role\":\"user\",\"content\":\"{u}\"}},\
-             {{\"role\":\"assistant\",\"content\":\"{a}\",\"reasoning_content\":\"{r}\"}}]}}",
+             {{\"role\":\"assistant\",\"content\":\"{a}\",\"reasoning\":\"{r}\"}}]}}",
             sys = "s".repeat(4000),
             u = "u".repeat(90_000),
             a = "a".repeat(2000),
