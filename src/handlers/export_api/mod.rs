@@ -1,6 +1,6 @@
 //! 审计数据导出接口：`GET /dashboard/api/records/export`
 //!
-//! 规范见 [`docs/design/audit-export.md`]。
+//! 规范见 [`docs/AUDIT_EXPORT.md`]。
 //!
 //! 实现要点（按规范）：
 //! - 筛选参数与 `/api/records` **共用 `build_filters`**，语义由构造保证一致；
@@ -30,7 +30,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::db::records_query::{split_multi, ListParams, ShardInput};
 use crate::db::store::AuditStore;
-use crate::handlers::export_api::adapter::TruncatePolicy;
+use crate::handlers::export_api::adapter::{ImagesMode, ReasoningMode, TruncatePolicy};
 use crate::handlers::export_api::producer::{spawn, Job, JobOptions};
 use crate::handlers::export_api::throttle::ThrottleConfig;
 use crate::state::app_state::AppState;
@@ -88,6 +88,7 @@ pub struct ExportParams {
     pub max_tokens: Option<i64>,
     pub dedup: Option<String>,
     pub images: Option<String>,
+    pub reasoning: Option<String>,
     pub compress: Option<String>,
     pub allow_recent: Option<String>,
     pub download: Option<String>,
@@ -319,14 +320,28 @@ async fn prepare(app: &Arc<AppState>, p: ExportParams) -> Result<Prepared, Respo
             ))
         }
     };
-    let images_drop = match p.images.as_deref() {
-        None | Some("drop") => true,
-        Some("keep_url") => false,
+    let images_mode = match p.images.as_deref() {
+        // 默认 drop（整轮丢弃含图片的轮次，避免训练侧出现多模态脏数据）
+        None | Some("drop") => ImagesMode::Drop,
+        Some("keep") | Some("keep_url") => ImagesMode::Keep,
         Some(other) => {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "invalid_param",
-                format!("`images` must be drop|keep_url, got {other}"),
+                format!("`images` must be drop|keep, got {other}"),
+            ))
+        }
+    };
+    let reasoning_mode = match p.reasoning.as_deref() {
+        // 默认 keep：思考留在 reasoning_content，不污染 content
+        None | Some("keep") => ReasoningMode::Keep,
+        Some("merge") | Some("merge_content") => ReasoningMode::MergeContent,
+        Some("drop") => ReasoningMode::Drop,
+        Some(other) => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid_param",
+                format!("`reasoning` must be keep|merge_content|drop, got {other}"),
             ))
         }
     };
@@ -434,7 +449,8 @@ async fn prepare(app: &Arc<AppState>, p: ExportParams) -> Result<Prepared, Respo
                 min_tokens,
                 max_tokens,
                 dedup,
-                images_drop,
+                reasoning: reasoning_mode,
+                images: images_mode,
                 compress_zstd,
                 page_limit: limit,
                 throttle: ThrottleConfig::default(),
@@ -480,7 +496,7 @@ mod tests {
         let p = parse(
             "type=chat.completions,responses&from=1&to=2&model=DeepSeek&status=200,429\
              &client=Codex&session_id=abc&request_id=r1&q=hello&meta=none&limit=100\
-             &truncate=drop&dedup=none&images=keep_url&compress=zstd&download=0",
+             &truncate=drop&dedup=none&images=keep&reasoning=merge&compress=zstd&download=0",
         );
         assert_eq!(p.kinds.as_deref(), Some("chat.completions,responses"));
         assert_eq!(p.status.as_deref(), Some("200,429"));

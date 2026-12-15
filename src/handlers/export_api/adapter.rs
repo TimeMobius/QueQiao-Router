@@ -1,7 +1,7 @@
 //! 三族对话接口 → 统一 `messages` 格式的归一化。
 //!
 //! 输出形态固定为 OpenAI chat 的 `messages`（三种接口的超集），
-//! 见 `docs/design/audit-export.md` §4.1。所有归一步骤都是纯函数，便于 golden 测试。
+//! 见 `docs/AUDIT_EXPORT.md` §4.1。所有归一步骤都是纯函数，便于 golden 测试。
 //!
 //! 原则：
 //! - 未知 block **不静默丢弃**，一律记入 `warnings`；
@@ -51,6 +51,8 @@ pub(crate) enum Skip {
     TooShort,
     /// `completion_tokens` 高于上限。
     TooLongOutput,
+    /// `images=drop` 时，含图片的那一轮包含最终 assistant 目标被整轮丢弃 → 样本作废。
+    ImageTurnDropped,
 }
 
 impl Skip {
@@ -66,12 +68,74 @@ impl Skip {
             Skip::FinishReason => "finish_reason_filtered",
             Skip::TooShort => "too_short",
             Skip::TooLongOutput => "too_long_output",
+            Skip::ImageTurnDropped => "image_turn_dropped",
         }
     }
 }
 
-/// 按 `Type` 分派到对应适配器。
+/// `reasoning_content` 的处理方式（导出专属参数 `reasoning`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReasoningMode {
+    /// 保留为独立字段 `reasoning_content`（默认，原行为）。
+    Keep,
+    /// 并入该条消息的 `content` 文本（若现有 content 为字符串则前置拼接；否则原样并保留字段）。
+    MergeContent,
+    /// 丢弃思考内容，不写入任何字段。
+    Drop,
+}
+
+/// 图片的处理方式（导出专属参数 `images`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImagesMode {
+    /// 默认：整轮丢弃——含图片的 user 及其后续 assistant/tool，直到下一个 user 之前全部删除。
+    Drop,
+    /// 完整保留所有多模态数据（不剥离任何图片/多模态 part）。
+    Keep,
+}
+
+/// 归一化时的导出策略开关（由 handler 侧按 query 参数校验后传入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub reasoning: ReasoningMode,
+    pub images: ImagesMode,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            reasoning: ReasoningMode::Keep,
+            images: ImagesMode::Drop,
+        }
+    }
+}
+
+/// 按 `Type` 分派到对应适配器（使用默认策略，便于测试）。
+#[cfg(test)]
 pub(crate) fn adapt(kind: &str, request: &Value, response: &Value) -> Result<Adapted, Skip> {
+    adapt_with(kind, request, response, Options::default())
+}
+
+/// 按 `Type` 分派到对应适配器。
+pub(crate) fn adapt_with(
+    kind: &str,
+    request: &Value,
+    response: &Value,
+    opts: Options,
+) -> Result<Adapted, Skip> {
+    let mut out = match kind {
+        "chat.completions" => chat(request, response)?,
+        "anthropic.messages" => anthropic(request, response)?,
+        "responses" => responses(request, response)?,
+        "text_completion" => completion(request, response)?,
+        _ => return Err(Skip::Unparsable),
+    };
+    post_process(&mut out, opts)?;
+    Ok(out)
+}
+
+/// 保留旧函数名作为内部实现（不再直接对外）。
+#[allow(dead_code)]
+fn adapt_legacy(kind: &str, request: &Value, response: &Value) -> Result<Adapted, Skip> {
     match kind {
         "chat.completions" => chat(request, response),
         "anthropic.messages" => anthropic(request, response),
@@ -80,8 +144,6 @@ pub(crate) fn adapt(kind: &str, request: &Value, response: &Value) -> Result<Ada
         _ => Err(Skip::Unparsable),
     }
 }
-
-// ---------------------------------------------------------------- chat.completions
 
 fn chat(request: &Value, response: &Value) -> Result<Adapted, Skip> {
     let mut out = Adapted::default();
@@ -254,6 +316,7 @@ fn convert_anthropic_message(m: &Value, out: &mut Vec<Value>, adapted: &mut Adap
     };
 
     let mut texts: Vec<String> = Vec::new();
+    let mut image_parts: Vec<Value> = Vec::new();
     let mut tool_calls: Vec<Value> = Vec::new();
     for b in blocks {
         match b.get("type").and_then(Value::as_str) {
@@ -262,7 +325,11 @@ fn convert_anthropic_message(m: &Value, out: &mut Vec<Value>, adapted: &mut Adap
                     texts.push(t.to_string());
                 }
             }
-            Some("image") => out_warning_image(adapted),
+            Some("image") => {
+                // 保留图片块（images=keep 需要完整数据；drop 由后处理整轮删除）
+                adapted.warn("images_present");
+                image_parts.push(b.clone());
+            }
             Some("tool_use") => tool_calls.push(json!({
                 "id": b.get("id").cloned().unwrap_or(Value::Null),
                 "type": "function",
@@ -273,23 +340,30 @@ fn convert_anthropic_message(m: &Value, out: &mut Vec<Value>, adapted: &mut Adap
             })),
             Some("tool_result") => {
                 let call_id = b.get("tool_use_id").cloned().unwrap_or(Value::Null);
-                let text = blocks_to_text(b.get("content").unwrap_or(&Value::Null));
-                out.push(json!({"role": "tool", "tool_call_id": call_id, "content": text}));
+                let rc = tool_result_content(b.get("content").unwrap_or(&Value::Null));
+                out.push(json!({"role": "tool", "tool_call_id": call_id, "content": rc}));
             }
             other => adapted.warn(format!("unknown_block_dropped:{}", other.unwrap_or("?"))),
         }
     }
-    if !texts.is_empty() || !tool_calls.is_empty() {
+    if !texts.is_empty() || !tool_calls.is_empty() || !image_parts.is_empty() {
         let mut msg = Map::new();
         msg.insert("role".into(), json!(role));
-        msg.insert(
-            "content".into(),
+        let content = if image_parts.is_empty() {
             if texts.is_empty() {
                 Value::Null
             } else {
                 json!(texts.join(""))
-            },
-        );
+            }
+        } else {
+            let mut parts: Vec<Value> = texts
+                .iter()
+                .map(|t| json!({"type": "text", "text": t}))
+                .collect();
+            parts.extend(image_parts);
+            Value::Array(parts)
+        };
+        msg.insert("content".into(), content);
         if !tool_calls.is_empty() {
             msg.insert("tool_calls".into(), Value::Array(tool_calls));
         }
@@ -297,8 +371,30 @@ fn convert_anthropic_message(m: &Value, out: &mut Vec<Value>, adapted: &mut Adap
     }
 }
 
-fn out_warning_image(adapted: &mut Adapted) {
-    adapted.warn("images_dropped");
+/// tool_result 的 content：保留其中文本；若含图片块则输出多模态数组（供 `images=keep`）。
+fn tool_result_content(v: &Value) -> Value {
+    let Some(items) = v.as_array() else {
+        return json!(blocks_to_text(v));
+    };
+    let has_image = items
+        .iter()
+        .any(|b| b.get("type").and_then(Value::as_str) == Some("image"));
+    if !has_image {
+        return json!(blocks_to_text(v));
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    for b in items {
+        match b.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    parts.push(json!({"type": "text", "text": t}));
+                }
+            }
+            Some("image") => parts.push(b.clone()),
+            _ => {}
+        }
+    }
+    Value::Array(parts)
 }
 
 fn blocks_to_text(v: &Value) -> String {
@@ -423,7 +519,11 @@ fn normalize_responses_parts(content: &Value, adapted: &mut Adapted) -> Value {
                     json!({"type": "text", "text": p.get("text").cloned().unwrap_or(Value::Null)}),
                 );
             }
-            Some("input_image") => adapted.warn("images_dropped"),
+            Some("input_image") | Some("image") | Some("image_url") => {
+                // 保留图片 part（images=keep 需要完整数据；drop 由后处理整轮删除）
+                adapted.warn("images_present");
+                out.push(p.clone());
+            }
             other => adapted.warn(format!("unknown_block_dropped:{}", other.unwrap_or("?"))),
         }
     }
@@ -533,36 +633,258 @@ fn completion(request: &Value, response: &Value) -> Result<Adapted, Skip> {
 
 // ---------------------------------------------------------------- 通用后处理
 
-/// 去掉图片 part（策略 `images=drop`），返回被移除的数量。
-pub(crate) fn strip_images(messages: &mut [Value]) -> usize {
-    let mut removed = 0;
-    for m in messages.iter_mut() {
-        // 先在 content 数组上原地过滤，借用结束再回写对象字段
-        let replacement: Option<Value> = {
-            let Some(obj) = m.as_object_mut() else {
-                continue;
-            };
-            let Some(Value::Array(parts)) = obj.get_mut("content") else {
-                continue;
-            };
-            let before = parts.len();
-            parts.retain(|p| p.get("type").and_then(Value::as_str) != Some("image_url"));
-            removed += before - parts.len();
-            if parts.is_empty() {
-                Some(Value::Null)
-            } else if parts.len() == 1
-                && parts[0].get("type").and_then(Value::as_str) == Some("text")
-            {
-                Some(parts[0].get("text").cloned().unwrap_or(Value::Null))
-            } else {
-                None
+fn role_of(m: &Value) -> &str {
+    m.get("role").and_then(Value::as_str).unwrap_or("")
+}
+
+/// 归一化后的顶层 `tools`（统一成 OpenAI function-tool 形状）。
+///
+/// - `chat.completions`：已是 `{type:function, function:{…}}`，原样返回；
+/// - `anthropic.messages`：`{name, description, input_schema}` → function 形状；
+/// - `responses`：`{type:function, name, description, parameters}` → function 形状，
+///   非 function 的内建工具（如 `{type:"web_search"}`）原样保留。
+/// 空/缺失返回 `None`。
+pub(crate) fn normalized_tools(request: &Value, kind: &str) -> Option<Value> {
+    let tools = request.get("tools")?.as_array()?;
+    if tools.is_empty() {
+        return None;
+    }
+    let out: Vec<Value> = tools
+        .iter()
+        .map(|t| match kind {
+            "anthropic.messages" => {
+                if t.get("input_schema").is_some() || t.get("name").is_some() {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.get("name").cloned().unwrap_or(Value::Null),
+                            "description": t.get("description").cloned().unwrap_or(Value::Null),
+                            "parameters": t.get("input_schema").cloned().unwrap_or(json!({})),
+                        }
+                    })
+                } else {
+                    t.clone()
+                }
             }
-        };
-        if let (Some(rep), Some(obj)) = (replacement, m.as_object_mut()) {
-            obj.insert("content".into(), rep);
+            "responses" => {
+                // 内建工具（非 function）原样保留
+                if t.get("type").and_then(Value::as_str) != Some("function") {
+                    t.clone()
+                } else if t.get("function").is_some() {
+                    t.clone()
+                } else {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.get("name").cloned().unwrap_or(Value::Null),
+                            "description": t.get("description").cloned().unwrap_or(Value::Null),
+                            "parameters": t.get("parameters").cloned().unwrap_or(json!({})),
+                        }
+                    })
+                }
+            }
+            _ => t.clone(),
+        })
+        .collect();
+    Some(Value::Array(out))
+}
+
+/// 是否多模态图片 part。
+fn part_is_image(p: &Value) -> bool {
+    let typ = p.get("type").and_then(Value::as_str).unwrap_or("");
+    if matches!(
+        typ,
+        "image_url" | "image" | "input_image" | "image_base64" | "image_url_base64"
+    ) {
+        return true;
+    }
+    if typ.contains("image") {
+        return true;
+    }
+    // 部分客户端把 image_url 直接放进 part 而不给 type
+    p.get("image_url").is_some()
+}
+
+/// 字符串里是否内嵌了图片（data URI 或超长 base64）。
+fn string_has_embedded_image(s: &str) -> bool {
+    if s.contains("data:image/") {
+        return true;
+    }
+    has_long_base64(s, 512)
+}
+
+fn has_long_base64(s: &str, min_len: usize) -> bool {
+    let mut run = 0usize;
+    for b in s.bytes() {
+        let is_b64 = b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=';
+        if is_b64 {
+            run += 1;
+            if run >= min_len {
+                return true;
+            }
+        } else {
+            run = 0;
         }
     }
-    removed
+    false
+}
+
+fn content_has_image(content: &Value) -> bool {
+    match content {
+        Value::Array(parts) => parts.iter().any(part_is_image),
+        Value::String(s) => string_has_embedded_image(s),
+        _ => false,
+    }
+}
+
+fn message_has_image(m: &Value) -> bool {
+    m.get("content").map(content_has_image).unwrap_or(false)
+}
+
+/// 把 tool 消息的 `content` 统一为字符串。
+///
+/// 已是字符串的原样返回；数组/对象打平成文本（保留多模态时由调用方跳过）。
+fn flatten_tool_content(content: &Value) -> Value {
+    match content {
+        Value::Null => json!(""),
+        Value::String(s) => json!(s),
+        Value::Array(items) => {
+            let mut parts: Vec<String> = Vec::new();
+            for it in items {
+                match it {
+                    Value::String(s) => parts.push(s.clone()),
+                    Value::Object(_) => {
+                        if let Some(t) = it.get("text").and_then(Value::as_str) {
+                            parts.push(t.to_string());
+                        } else if let Some(c) = it.get("content").and_then(Value::as_str) {
+                            parts.push(c.to_string());
+                        } else {
+                            parts.push(it.to_string());
+                        }
+                    }
+                    other => parts.push(other.to_string()),
+                }
+            }
+            json!(parts.join("\n"))
+        }
+        other => json!(other.to_string()),
+    }
+}
+
+/// `images=drop`：整轮丢弃含图片的轮次。
+///
+/// 一轮 = 一个 `user` 起，直到下一个 `user` 之前（含其后的 assistant/tool）。
+/// 只要该轮任一消息含图片，就把整轮删除。返回 (最终 assistant 是否被丢, 删除条数)。
+pub(crate) fn drop_image_turns(messages: &mut Vec<Value>) -> (bool, usize) {
+    let n = messages.len();
+    if n == 0 {
+        return (false, 0);
+    }
+    let last_idx = n - 1;
+    let mut keep = vec![true; n];
+    let mut i = 0usize;
+    while i < n {
+        if role_of(&messages[i]) == "user" {
+            let mut j = i + 1;
+            while j < n && role_of(&messages[j]) != "user" {
+                j += 1;
+            }
+            let turn_has_image = (i..j).any(|k| message_has_image(&messages[k]));
+            if turn_has_image {
+                for k in keep.iter_mut().take(j).skip(i) {
+                    *k = false;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let dropped_final = !keep[last_idx];
+    let removed = keep.iter().filter(|k| !**k).count();
+    if removed > 0 {
+        let mut idx = 0usize;
+        messages.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
+    (dropped_final, removed)
+}
+
+/// 适配之后统一应用导出策略：角色归一化、tool content、reasoning、images。
+fn post_process(out: &mut Adapted, opts: Options) -> Result<(), Skip> {
+    // 1) 角色归一化：developer → system（三族接口都可能出现）
+    for m in out.messages.iter_mut() {
+        if let Some(obj) = m.as_object_mut() {
+            if obj.get("role").and_then(Value::as_str) == Some("developer") {
+                obj.insert("role".into(), json!("system"));
+            }
+        }
+    }
+
+    // 2) tool 消息 content 统一为字符串（保留多模态且确有图片时跳过）
+    for m in out.messages.iter_mut() {
+        if role_of(m) != "tool" {
+            continue;
+        }
+        let has_img = m.get("content").map(content_has_image).unwrap_or(false);
+        if opts.images == ImagesMode::Keep && has_img {
+            continue;
+        }
+        let flattened = flatten_tool_content(m.get("content").unwrap_or(&Value::Null));
+        if let Some(obj) = m.as_object_mut() {
+            obj.insert("content".into(), flattened);
+        }
+    }
+
+    // 3) reasoning_content：保留 / 合并进 content / 丢弃
+    match opts.reasoning {
+        ReasoningMode::Keep => {}
+        ReasoningMode::Drop => {
+            for m in out.messages.iter_mut() {
+                if let Some(obj) = m.as_object_mut() {
+                    obj.remove("reasoning_content");
+                }
+            }
+        }
+        ReasoningMode::MergeContent => {
+            for m in out.messages.iter_mut() {
+                let Some(obj) = m.as_object_mut() else {
+                    continue;
+                };
+                let reasoning = obj
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let Some(reasoning) = reasoning else {
+                    continue;
+                };
+                let merged = match obj.get("content").and_then(Value::as_str) {
+                    Some(c) if !c.is_empty() => format!("{reasoning}\n{c}"),
+                    _ => reasoning,
+                };
+                obj.insert("content".into(), json!(merged));
+                obj.remove("reasoning_content");
+            }
+        }
+    }
+
+    // 4) images
+    if opts.images == ImagesMode::Drop {
+        let (dropped_final, removed) = drop_image_turns(&mut out.messages);
+        if removed > 0 {
+            out.warn(format!("image_turns_dropped:{removed}"));
+        }
+        if dropped_final {
+            // 含图片的那一轮正是最终问答轮 → 目标被丢弃，整条样本作废
+            return Err(Skip::ImageTurnDropped);
+        }
+    }
+
+    Ok(())
 }
 
 /// 按字符类别估算 token 数。
@@ -965,14 +1287,197 @@ mod tests {
     }
 
     #[test]
-    fn strip_images_removes_parts_and_flattens_single_text() {
-        let mut messages = vec![json!({"role": "user", "content": [
-            {"type": "text", "text": "look"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
-        ]})];
-        let removed = strip_images(&mut messages);
-        assert_eq!(removed, 1);
-        assert_eq!(messages[0]["content"], json!("look"));
+    fn drop_image_turns_removes_whole_turn() {
+        // 第 1 轮含图片 → 整轮删除；第 2 轮保留
+        let mut messages = vec![
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+            ]}),
+            json!({"role": "assistant", "content": "seen"}),
+            json!({"role": "user", "content": "q2"}),
+            json!({"role": "assistant", "content": "a2"}),
+        ];
+        let (dropped_final, removed) = drop_image_turns(&mut messages);
+        assert_eq!(removed, 2, "含图片的 user 与后续 assistant 都要删");
+        assert!(!dropped_final);
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|m| m.get("role").and_then(Value::as_str).unwrap_or(""))
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant"]);
+        assert_eq!(messages[1]["content"], json!("q2"));
+    }
+
+    #[test]
+    fn drop_image_turns_flags_final_turn_dropped() {
+        // 图片就在最后一轮 → 目标被删，需整条丢弃
+        let mut messages = vec![
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,ZZZ"}}
+            ]}),
+            json!({"role": "assistant", "content": "a2"}),
+        ];
+        let (dropped_final, removed) = drop_image_turns(&mut messages);
+        assert!(dropped_final, "最终轮被整轮删掉时必须报出来");
+        assert_eq!(removed, 2);
+        assert_eq!(messages.len(), 2);
+    }
+
+    #[test]
+    fn drop_image_turns_detects_embedded_data_uri_in_string() {
+        // 图片塞在字符串里（这是线上最常见的形态）
+        let mut messages = vec![
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "see data:image/png;base64,iVBORw0KGgo"}),
+            json!({"role": "assistant", "content": "a2"}),
+        ];
+        let (dropped_final, removed) = drop_image_turns(&mut messages);
+        assert!(dropped_final);
+        assert_eq!(removed, 2);
+    }
+
+    #[test]
+    fn drop_image_turns_leaves_clean_conversation_untouched() {
+        let mut messages = vec![
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "content": "a1"}),
+        ];
+        let before = messages.clone();
+        let (dropped_final, removed) = drop_image_turns(&mut messages);
+        assert!(!dropped_final);
+        assert_eq!(removed, 0);
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn developer_role_is_normalized_to_system() {
+        let req = json!({"messages": [
+            {"role": "developer", "content": "be terse"},
+            {"role": "user", "content": "hi"}
+        ]});
+        let resp = json!({"choices": [{"message": {"role": "assistant", "content": "ok"}}]});
+        let a = adapt("chat.completions", &req, &resp).unwrap();
+        assert_eq!(a.messages[0]["role"], json!("system"));
+        assert_eq!(a.messages[0]["content"], json!("be terse"));
+    }
+
+    #[test]
+    fn reasoning_keep_merge_and_drop_modes() {
+        let req = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let resp = json!({"choices": [{"message": {
+            "role": "assistant", "content": "answer", "reasoning_content": "thought"
+        }}]});
+
+        let keep = adapt_with(
+            "chat.completions",
+            &req,
+            &resp,
+            Options {
+                reasoning: ReasoningMode::Keep,
+                images: ImagesMode::Drop,
+            },
+        )
+        .unwrap();
+        assert_eq!(keep.messages[1]["reasoning_content"], json!("thought"));
+        assert_eq!(keep.messages[1]["content"], json!("answer"));
+
+        let merged = adapt_with(
+            "chat.completions",
+            &req,
+            &resp,
+            Options {
+                reasoning: ReasoningMode::MergeContent,
+                images: ImagesMode::Drop,
+            },
+        )
+        .unwrap();
+        assert!(merged.messages[1].get("reasoning_content").is_none());
+        let c = merged.messages[1]["content"].as_str().unwrap();
+        assert!(c.contains("thought") && c.contains("answer"), "实际 {c}");
+
+        let dropped = adapt_with(
+            "chat.completions",
+            &req,
+            &resp,
+            Options {
+                reasoning: ReasoningMode::Drop,
+                images: ImagesMode::Drop,
+            },
+        )
+        .unwrap();
+        assert!(dropped.messages[1].get("reasoning_content").is_none());
+        assert_eq!(dropped.messages[1]["content"], json!("answer"));
+    }
+
+    #[test]
+    fn tool_content_is_flattened_to_string() {
+        let req = json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "line1"},
+                {"type": "text", "text": "line2"}
+            ]}
+        ]});
+        let resp = json!({"choices": [{"message": {"role": "assistant", "content": "done"}}]});
+        let a = adapt("chat.completions", &req, &resp).unwrap();
+        let c = a.messages[1]["content"]
+            .as_str()
+            .expect("tool content 必须是字符串");
+        assert!(c.contains("line1") && c.contains("line2"), "实际 {c}");
+    }
+
+    #[test]
+    fn tools_are_normalized_for_all_families() {
+        // anthropic: {name,input_schema} → {type:function,function:{…}}
+        let req = json!({
+            "system": "s",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "read_file", "description": "read",
+                       "input_schema": {"type": "object", "properties": {}}}]
+        });
+        let resp = json!({"content": [{"type": "text", "text": "ok"}]});
+        let t = normalized_tools(&req, "anthropic.messages").expect("tools");
+        assert_eq!(t[0]["type"], json!("function"));
+        assert_eq!(t[0]["function"]["name"], json!("read_file"));
+        assert!(t[0]["function"]["parameters"].is_object());
+
+        // responses: {type:function,name,parameters}
+        let req2 = json!({"input": "hi", "tools": [
+            {"type": "function", "name": "grep", "description": "d",
+             "parameters": {"type": "object"}},
+            {"type": "web_search"}
+        ]});
+        let t2 = normalized_tools(&req2, "responses").expect("tools");
+        assert_eq!(t2[0]["function"]["name"], json!("grep"));
+        assert_eq!(t2[1]["type"], json!("web_search"), "内建工具原样保留");
+
+        // chat.completions 原样返回
+        let req3 = json!({"messages": [], "tools": [{"type": "function",
+            "function": {"name": "f", "parameters": {}}}]});
+        let t3 = normalized_tools(&req3, "chat.completions").unwrap();
+        assert_eq!(t3[0]["function"]["name"], json!("f"));
+    }
+
+    #[test]
+    fn keep_last_turns_can_empty_body_and_producer_must_drop_it() {
+        // 只有 system + 一条超大 assistant：预算不够 → complete_turns 把正文削光，
+        // 结果只剩 system。这种结果必须由调用方（producer）判空丢弃。
+        let messages = vec![
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "assistant", "content": "y".repeat(4000)}),
+        ];
+        let (kept, n) = keep_last_turns(messages, 10);
+        assert_eq!(
+            n, 1,
+            "只剩 system，不再有 assistant 目标（producer 会按 TooLong 丢弃）"
+        );
+        assert_eq!(kept[0]["role"], json!("system"));
+        assert!(!kept.last().is_some_and(|m| m["role"] == json!("assistant")));
     }
 
     #[test]

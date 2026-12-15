@@ -20,7 +20,8 @@ use crate::db::records_query::{query_records_multi_opts, ListParams, ShardInput}
 use crate::db::store::AuditStore;
 use crate::db::writer::AuditWriter;
 use crate::handlers::export_api::adapter::{
-    adapt, estimate_tokens, strip_images, truncate, Skip, TruncatePolicy,
+    adapt_with, estimate_tokens, normalized_tools, truncate, Adapted, ImagesMode, Options,
+    ReasoningMode, Skip, TruncatePolicy,
 };
 use crate::handlers::export_api::throttle::{AdaptiveThrottle, Level, PageSizer, ThrottleConfig};
 
@@ -36,7 +37,10 @@ pub(crate) struct JobOptions {
     pub min_tokens: i64,
     pub max_tokens: i64,
     pub dedup: bool,
-    pub images_drop: bool,
+    /// `reasoning_content` 处理方式。
+    pub reasoning: ReasoningMode,
+    /// 图片处理方式。
+    pub images: ImagesMode,
     pub compress_zstd: bool,
     pub page_limit: i64,
     pub throttle: ThrottleConfig,
@@ -257,17 +261,23 @@ async fn render_one(
 
     // ---- 归一化 ----
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    let mut adapted = adapt(kind, &request, &response)?;
-
-    if job.opts.images_drop {
-        let removed = strip_images(&mut adapted.messages);
-        if removed > 0 {
-            adapted.warnings.push(format!("images_dropped:{removed}"));
-        }
-    }
+    let adapted = adapt_with(
+        kind,
+        &request,
+        &response,
+        Options {
+            reasoning: job.opts.reasoning,
+            images: job.opts.images,
+        },
+    )?;
+    let Adapted {
+        mut messages,
+        mut warnings,
+        ctx_messages: adapted_ctx,
+    } = adapted;
     // 纯工具轮次（没有任何自然语言目标）默认丢弃，可用 finish_reason 与
     // 下游策略决定是否需要；规范 §5 的默认值是 drop。
-    let last_is_tool_only = adapted.messages.last().is_some_and(|m| {
+    let last_is_tool_only = messages.last().is_some_and(|m| {
         let no_text = m
             .get("content")
             .map(|c| c.is_null() || c.as_str().is_some_and(str::is_empty))
@@ -287,15 +297,14 @@ async fn render_one(
     }
 
     if kind != "chat.completions" && request.get("tools").is_some() {
-        adapted.warnings.push("tools_not_normalized".to_string());
+        warnings.push("tools_hoisted_from_request".to_string());
     }
 
     let ctx_tokens = item
         .get("promptTokens")
         .and_then(Value::as_i64)
-        .unwrap_or_else(|| estimate_tokens(&adapted.messages));
-    let ctx_messages = adapted.ctx_messages.max(adapted.messages.len());
-    let mut messages = adapted.messages;
+        .unwrap_or_else(|| estimate_tokens(&messages));
+    let ctx_messages = adapted_ctx.max(messages.len());
     let mut kept = messages.len();
     let mut truncated = false;
 
@@ -313,15 +322,18 @@ async fn render_one(
         truncated = true;
     }
 
+    // 截断后判空：`complete_turns` 可能把保留段整段削光，只剩 system 或空。
+    // 此时目标回复已经没了，当作 context_too_long 丢弃，避免空样本/半轮样本污染。
+    if truncated && !messages.last().is_some_and(is_turn_end_assistant) {
+        return Err(Skip::TooLong);
+    }
+
     // ---- 组装 ----
     let mut obj = serde_json::Map::new();
     obj.insert("messages".into(), Value::Array(messages));
-    if kind == "chat.completions" {
-        if let Some(tools) = request.get("tools") {
-            if tools.as_array().is_some_and(|a| !a.is_empty()) {
-                obj.insert("tools".into(), tools.clone());
-            }
-        }
+    // tools 统一提到行顶层（三族接口都尝试；形状统一为 OpenAI function-tool）
+    if let Some(tools) = normalized_tools(&request, kind) {
+        obj.insert("tools".into(), tools);
     }
     if job.opts.meta_inline {
         obj.insert("_meta".into(), item.clone());
@@ -342,11 +354,25 @@ async fn render_one(
                 "ctxMessagesKept": kept,
                 "ctxTokens": ctx_tokens,
                 "images": item.get("imageCount").cloned().unwrap_or(json!(0)),
-                "warnings": adapted.warnings,
+                "reasoning": match job.opts.reasoning {
+                    ReasoningMode::Keep => "keep",
+                    ReasoningMode::MergeContent => "merge_content",
+                    ReasoningMode::Drop => "drop",
+                },
+                "imagesMode": match job.opts.images {
+                    ImagesMode::Drop => "drop",
+                    ImagesMode::Keep => "keep",
+                },
+                "warnings": warnings,
             }),
         );
     }
     serde_json::to_string(&Value::Object(obj)).map_err(|_| Skip::Unparsable)
+}
+
+/// assistant 结束一轮（有最终回复文本或 tool_calls）。
+fn is_turn_end_assistant(m: &Value) -> bool {
+    m.get("role").and_then(Value::as_str) == Some("assistant")
 }
 
 fn encode_chunk(enc: &mut Option<ZstdEncoder>, data: &[u8]) -> Vec<u8> {
