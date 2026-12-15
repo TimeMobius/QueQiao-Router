@@ -4,7 +4,7 @@
 //! - 分页查询（DB 读）与网络发送都在本线程**串行**完成，避免给 DB / IO 施加并发压力；
 //! - **解压 + 解析 + 归一化 + 序列化**这段纯 CPU 工作交给内部 rayon 线程池并行，
 //!   每个 `max_context_tokens` 相关的估算/截断/拼接也都在工作线程完成；
-//! - 工作线程数有限（默认 `min(核数, 8)`，可用环境变量 `QQ_EXPORT_WORKERS` 覆盖），
+//! - 工作线程数有限（默认 `min(核数, 64)`，可用环境变量 `QQ_EXPORT_WORKERS` 覆盖），
 //!   且导出本就跑在独立 std 线程 + 独立 runtime 上，不占用网关转发 worker，
 //!   因此对主转发路径几乎无影响；
 //! - 有界 channel 提供背压；客户端断开 → `send` 失败 → 循环立即退出；
@@ -35,7 +35,7 @@ use crate::handlers::export_api::throttle::{AdaptiveThrottle, Level, PageSizer, 
 type ZstdEncoder = zstd::stream::write::Encoder<'static, Vec<u8>>;
 
 /// 默认工作线程上限：既避免在多核机器上过度占用，又能让 CPU 不再成为瓶颈。
-const DEFAULT_WORKER_CAP: usize = 8;
+const DEFAULT_WORKER_CAP: usize = 64;
 
 /// 导出的行为参数（已在 handler 侧校验过）。
 #[derive(Debug, Clone)]
