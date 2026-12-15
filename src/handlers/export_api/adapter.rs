@@ -816,7 +816,7 @@ pub(crate) fn drop_image_turns(messages: &mut Vec<Value>) -> (bool, usize) {
     (dropped_final, removed)
 }
 
-/// 适配之后统一应用导出策略：角色归一化、tool content、reasoning、images。
+/// 适配之后统一应用导出策略：角色归一化、images、tool content、reasoning。
 fn post_process(out: &mut Adapted, opts: Options) -> Result<(), Skip> {
     // 1) 角色归一化：developer → system（三族接口都可能出现）
     for m in out.messages.iter_mut() {
@@ -827,7 +827,20 @@ fn post_process(out: &mut Adapted, opts: Options) -> Result<(), Skip> {
         }
     }
 
-    // 2) tool 消息 content 统一为字符串（保留多模态且确有图片时跳过）
+    // 2) images（必须在打平 tool content 之前：否则 tool 里的多模态数组会先变成
+    //    字符串，导致整轮图片检测失效）
+    if opts.images == ImagesMode::Drop {
+        let (dropped_final, removed) = drop_image_turns(&mut out.messages);
+        if removed > 0 {
+            out.warn(format!("image_turns_dropped:{removed}"));
+        }
+        if dropped_final {
+            // 含图片的那一轮正是最终问答轮 → 目标被丢弃，整条样本作废
+            return Err(Skip::ImageTurnDropped);
+        }
+    }
+
+    // 3) tool 消息 content 统一为字符串（保留多模态且确有图片时跳过）
     for m in out.messages.iter_mut() {
         if role_of(m) != "tool" {
             continue;
@@ -842,7 +855,7 @@ fn post_process(out: &mut Adapted, opts: Options) -> Result<(), Skip> {
         }
     }
 
-    // 3) reasoning_content：Keep=统一保留（含把 reasoning 并入）/ Drop=丢弃
+    // 4) reasoning_content：Keep=统一保留（含把 reasoning 并入）/ Drop=丢弃
     match opts.reasoning {
         ReasoningMode::Keep => {
             for m in out.messages.iter_mut() {
@@ -886,18 +899,6 @@ fn post_process(out: &mut Adapted, opts: Options) -> Result<(), Skip> {
                     obj.remove("reasoning");
                 }
             }
-        }
-    }
-
-    // 4) images
-    if opts.images == ImagesMode::Drop {
-        let (dropped_final, removed) = drop_image_turns(&mut out.messages);
-        if removed > 0 {
-            out.warn(format!("image_turns_dropped:{removed}"));
-        }
-        if dropped_final {
-            // 含图片的那一轮正是最终问答轮 → 目标被丢弃，整条样本作废
-            return Err(Skip::ImageTurnDropped);
         }
     }
 
@@ -1381,6 +1382,106 @@ mod tests {
         let a = adapt("chat.completions", &req, &resp).unwrap();
         assert_eq!(a.messages[0]["role"], json!("system"));
         assert_eq!(a.messages[0]["content"], json!("be terse"));
+    }
+
+    #[test]
+    fn images_keep_preserves_multimodal_parts() {
+        // keep 时结构化图片 part 原样保留（不剥、不整轮丢）
+        let req = json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+            ]}
+        ]});
+        let resp = json!({"choices": [{"message": {"role": "assistant", "content": "cat"}}]});
+        let a = adapt_with(
+            "chat.completions",
+            &req,
+            &resp,
+            Options {
+                reasoning: ReasoningMode::Keep,
+                images: ImagesMode::Keep,
+            },
+        )
+        .unwrap();
+        let parts = a.messages[0]["content"]
+            .as_array()
+            .expect("多模态数组应保留");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["type"], json!("image_url"));
+        assert_eq!(
+            a.messages.last().unwrap()["content"],
+            json!("cat"),
+            "assistant 目标仍在"
+        );
+    }
+
+    #[test]
+    fn images_drop_removes_turn_whose_image_is_in_tool_result() {
+        // 图片只出现在 tool 结果的数组里：必须整轮（user..tool/assistant）丢弃，
+        // 不能被"先打平 tool content"掩盖掉
+        let req = json!({"messages": [
+            {"role": "user", "content": "run it"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "shot", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "here is the screenshot"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,ZZZ"}}
+            ]},
+            {"role": "user", "content": "next question"},
+            {"role": "assistant", "content": "next answer"}
+        ]});
+        let resp = json!({"choices": [{"message": {"role": "assistant", "content": "done"}}]});
+        let a = adapt_with(
+            "chat.completions",
+            &req,
+            &resp,
+            Options {
+                reasoning: ReasoningMode::Keep,
+                images: ImagesMode::Drop,
+            },
+        )
+        .unwrap();
+        // 第一轮（user/assistant-call/tool）整轮被删，只剩第二轮 + 最终 assistant
+        let roles: Vec<_> = a
+            .messages
+            .iter()
+            .map(|m| m.get("role").and_then(Value::as_str).unwrap_or(""))
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant", "assistant"]);
+        assert_eq!(a.messages[0]["content"], json!("next question"));
+        assert!(a
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("image_turns_dropped")));
+    }
+
+    #[test]
+    fn tool_image_content_flattened_when_keep_mode_no_image() {
+        // keep 模式下但内容是纯文本数组 → 仍打平为字符串
+        let req = json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "a"}, {"type": "text", "text": "b"}
+            ]}
+        ]});
+        let resp = json!({"choices": [{"message": {"role": "assistant", "content": "ok"}}]});
+        let a = adapt_with(
+            "chat.completions",
+            &req,
+            &resp,
+            Options {
+                reasoning: ReasoningMode::Keep,
+                images: ImagesMode::Keep,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            a.messages[1]["content"],
+            json!("a\nb"),
+            "无图片时 tool content 仍应打平为字符串"
+        );
     }
 
     #[test]
