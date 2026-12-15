@@ -98,7 +98,7 @@ GET /dashboard/api/records/export
 | `max_tokens` | int | **`0`（不限制）** | 本次生成回复的**上限**（按 `completionTokens`）。`0` = 不限制 |
 | `dedup` | `prompt_sha256` \| `none` | `prompt_sha256` | 去重键 |
 | `images` | `drop` \| `keep` | `drop` | `drop` = **整轮丢弃**：含图片（结构化 part 或字符串内 `data:image/…`、超长 base64）的那个 `user` 及其后续 `assistant`/`tool`，直到下一个 `user` 之前全部删除；若被删的正是最终问答轮 → 整条样本跳过（`image_turn_dropped`）。`keep` = 完整保留全部多模态数据 |
-| `reasoning` | `keep` \| `merge_content` \| `drop` | `keep` | 思考内容处理方式：`keep` = 独立 `reasoning_content` 字段；`merge_content` = 并入该条 `content`（前置拼接）；`drop` = 丢弃 |
+| `reasoning` | `keep` \| `drop` | `keep` | 思考内容处理方式：`keep` = 统一保留到 `reasoning_content`（把老 vLLM 的 `reasoning` 字段也并入该字段，原样保留，不污染 `content`）；`drop` = 丢弃 |
 | `compress` | `none` \| `zstd` | `none` | 决定**产物的字节形态**（不是链路优化），详见 §3.4 |
 | `allow_recent` | `0` \| `1` | `0` | 允许 `to > now-2h`（仅供排障，生产勿用） |
 | `download` | `0` \| `1` | `1` | `1` 时加 `Content-Disposition: attachment`，浏览器原生落盘 |
@@ -261,7 +261,7 @@ Content-Disposition: attachment; filename="sft-20261209-7f3a1c.jsonl"   # downlo
 约定（详见 `reports/sft-export-samples/README.md`）：
 
 - **角色统一**：`developer` 一律归一化为 `system`（三族接口都可能有 `developer`）。
-- `reasoning_content` 默认独立字段，**不并入 `content`**；可用 `reasoning=merge_content|drop` 改变。
+- `reasoning_content` 默认独立字段，**不并入 `content`**；老 vLLM 的 `reasoning` 字段也统一并入 `reasoning_content`。可用 `reasoning=drop` 丢弃思考。
 - `tool_calls[].function.arguments` 是 **JSON 字符串**；anthropic 的 `tool_use.input`（对象）由服务端 `to_string`。
 - **`tool` 消息的 `content` 统一为字符串**（数组/对象会打平成文本）；仅当 `images=keep` 且确有图片时保留多模态数组。
 - `content=null` 且带 `tool_calls` 合法；`content=null` 且无 `tool_calls` 的 assistant 消息不合法（该条进 skipped）。

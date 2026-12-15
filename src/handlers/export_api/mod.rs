@@ -333,15 +333,14 @@ async fn prepare(app: &Arc<AppState>, p: ExportParams) -> Result<Prepared, Respo
         }
     };
     let reasoning_mode = match p.reasoning.as_deref() {
-        // 默认 keep：思考留在 reasoning_content，不污染 content
+        // 默认 keep：思考统一留在 reasoning_content（含老 vLLM 的 reasoning），不污染 content
         None | Some("keep") => ReasoningMode::Keep,
-        Some("merge") | Some("merge_content") => ReasoningMode::MergeContent,
         Some("drop") => ReasoningMode::Drop,
         Some(other) => {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "invalid_param",
-                format!("`reasoning` must be keep|merge_content|drop, got {other}"),
+                format!("`reasoning` must be keep|drop, got {other}"),
             ))
         }
     };
@@ -496,7 +495,7 @@ mod tests {
         let p = parse(
             "type=chat.completions,responses&from=1&to=2&model=DeepSeek&status=200,429\
              &client=Codex&session_id=abc&request_id=r1&q=hello&meta=none&limit=100\
-             &truncate=drop&dedup=none&images=keep&reasoning=merge&compress=zstd&download=0",
+             &truncate=drop&dedup=none&images=keep&reasoning=drop&compress=zstd&download=0",
         );
         assert_eq!(p.kinds.as_deref(), Some("chat.completions,responses"));
         assert_eq!(p.status.as_deref(), Some("200,429"));

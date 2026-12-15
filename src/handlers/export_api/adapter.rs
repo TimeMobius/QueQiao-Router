@@ -76,10 +76,8 @@ impl Skip {
 /// `reasoning_content` 的处理方式（导出专属参数 `reasoning`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReasoningMode {
-    /// 保留为独立字段 `reasoning_content`（默认，原行为）。
+    /// 统一保留到 `reasoning_content`（把老 vLLM 的 `reasoning` 也并入），不污染 `content`。
     Keep,
-    /// 并入该条消息的 `content` 文本（若现有 content 为字符串则前置拼接；否则原样并保留字段）。
-    MergeContent,
     /// 丢弃思考内容，不写入任何字段。
     Drop,
 }
@@ -174,7 +172,7 @@ fn chat(request: &Value, response: &Value) -> Result<Adapted, Skip> {
     Ok(out)
 }
 
-/// 规范 assistant 消息：`reasoning` → `reasoning_content`，丢弃未知键。
+/// 规范 assistant 消息：`reasoning` / `reasoning_content` 都保留，交给 post_process 统一并入 `reasoning_content`。
 fn normalize_chat_assistant(raw: &Value, out: &mut Adapted) -> Value {
     let content = raw.get("content").cloned().unwrap_or(Value::Null);
     let mut msg = Map::new();
@@ -185,16 +183,21 @@ fn normalize_chat_assistant(raw: &Value, out: &mut Adapted) -> Value {
             msg.insert("tool_calls".into(), Value::Array(tc.clone()));
         }
     }
-    let reasoning = raw
+    if let Some(rc) = raw
         .get("reasoning_content")
-        .or_else(|| raw.get("reasoning"))
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if let Some(r) = reasoning {
-        msg.insert("reasoning_content".into(), json!(r));
-        if raw.get("reasoning").is_some() && raw.get("reasoning_content").is_none() {
-            out.warn("reasoning_mapped_to_reasoning_content");
-        }
+        .filter(|s| !s.is_empty())
+    {
+        msg.insert("reasoning_content".into(), json!(rc));
+    }
+    // 兼容老 vLLM：只带 `reasoning` 字段时原样保留，post_process 会并入 reasoning_content
+    if let Some(r) = raw
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        msg.insert("reasoning".into(), json!(r));
+        out.warn("reasoning_mapped_to_reasoning_content");
     }
     Value::Object(msg)
 }
@@ -839,35 +842,49 @@ fn post_process(out: &mut Adapted, opts: Options) -> Result<(), Skip> {
         }
     }
 
-    // 3) reasoning_content：保留 / 合并进 content / 丢弃
+    // 3) reasoning_content：Keep=统一保留（含把 reasoning 并入）/ Drop=丢弃
     match opts.reasoning {
-        ReasoningMode::Keep => {}
-        ReasoningMode::Drop => {
-            for m in out.messages.iter_mut() {
-                if let Some(obj) = m.as_object_mut() {
-                    obj.remove("reasoning_content");
-                }
-            }
-        }
-        ReasoningMode::MergeContent => {
+        ReasoningMode::Keep => {
             for m in out.messages.iter_mut() {
                 let Some(obj) = m.as_object_mut() else {
                     continue;
                 };
-                let reasoning = obj
+                let rc = obj
                     .get("reasoning_content")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                let Some(reasoning) = reasoning else {
-                    continue;
+                let reason = obj
+                    .get("reasoning")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                // 统一字段：既没有 reasoning_content 就用 reasoning 顶上；
+                // 两者都有且不同时，把 reasoning 也并入（拼接保留全部思考内容）。
+                let unified = match (rc, reason) {
+                    (Some(rc), Some(r)) => {
+                        if r == rc {
+                            rc
+                        } else {
+                            format!("{rc}\n{r}")
+                        }
+                    }
+                    (Some(rc), None) => rc,
+                    (None, Some(r)) => r,
+                    (None, None) => String::new(),
                 };
-                let merged = match obj.get("content").and_then(Value::as_str) {
-                    Some(c) if !c.is_empty() => format!("{reasoning}\n{c}"),
-                    _ => reasoning,
-                };
-                obj.insert("content".into(), json!(merged));
-                obj.remove("reasoning_content");
+                if !unified.is_empty() {
+                    obj.insert("reasoning_content".into(), json!(unified));
+                }
+                obj.remove("reasoning");
+            }
+        }
+        ReasoningMode::Drop => {
+            for m in out.messages.iter_mut() {
+                if let Some(obj) = m.as_object_mut() {
+                    obj.remove("reasoning_content");
+                    obj.remove("reasoning");
+                }
             }
         }
     }
@@ -1367,10 +1384,11 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_keep_merge_and_drop_modes() {
+    fn reasoning_keep_and_drop_modes() {
         let req = json!({"messages": [{"role": "user", "content": "hi"}]});
         let resp = json!({"choices": [{"message": {
-            "role": "assistant", "content": "answer", "reasoning_content": "thought"
+            "role": "assistant", "content": "answer",
+            "reasoning_content": "rc", "reasoning": "legacy"
         }}]});
 
         let keep = adapt_with(
@@ -1383,22 +1401,18 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(keep.messages[1]["reasoning_content"], json!("thought"));
-        assert_eq!(keep.messages[1]["content"], json!("answer"));
-
-        let merged = adapt_with(
-            "chat.completions",
-            &req,
-            &resp,
-            Options {
-                reasoning: ReasoningMode::MergeContent,
-                images: ImagesMode::Drop,
-            },
-        )
-        .unwrap();
-        assert!(merged.messages[1].get("reasoning_content").is_none());
-        let c = merged.messages[1]["content"].as_str().unwrap();
-        assert!(c.contains("thought") && c.contains("answer"), "实际 {c}");
+        // reasoning_content 与 reasoning 都并入 reasoning_content 原样保留
+        let rc = keep.messages[1]["reasoning_content"].as_str().unwrap();
+        assert!(rc.contains("rc") && rc.contains("legacy"), "实际 {rc}");
+        assert!(
+            keep.messages[1].get("reasoning").is_none(),
+            "reasoning 字段应被并走"
+        );
+        assert_eq!(
+            keep.messages[1]["content"],
+            json!("answer"),
+            "content 不受影响"
+        );
 
         let dropped = adapt_with(
             "chat.completions",
@@ -1411,7 +1425,30 @@ mod tests {
         )
         .unwrap();
         assert!(dropped.messages[1].get("reasoning_content").is_none());
+        assert!(dropped.messages[1].get("reasoning").is_none());
         assert_eq!(dropped.messages[1]["content"], json!("answer"));
+    }
+
+    #[test]
+    fn legacy_vllm_reasoning_field_is_preserved_when_only_reasoning() {
+        // 老 vLLM 只返回 reasoning 字段（无 reasoning_content）
+        let req = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let resp = json!({"choices": [{"message": {
+            "role": "assistant", "content": "answer", "reasoning": "old-think"
+        }}]});
+        let a = adapt_with(
+            "chat.completions",
+            &req,
+            &resp,
+            Options {
+                reasoning: ReasoningMode::Keep,
+                images: ImagesMode::Drop,
+            },
+        )
+        .unwrap();
+        assert_eq!(a.messages[1]["reasoning_content"], json!("old-think"));
+        assert!(a.messages[1].get("reasoning").is_none());
+        assert_eq!(a.messages[1]["content"], json!("answer"));
     }
 
     #[test]
@@ -1440,7 +1477,6 @@ mod tests {
             "tools": [{"name": "read_file", "description": "read",
                        "input_schema": {"type": "object", "properties": {}}}]
         });
-        let resp = json!({"content": [{"type": "text", "text": "ok"}]});
         let t = normalized_tools(&req, "anthropic.messages").expect("tools");
         assert_eq!(t[0]["type"], json!("function"));
         assert_eq!(t[0]["function"]["name"], json!("read_file"));

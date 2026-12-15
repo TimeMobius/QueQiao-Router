@@ -356,7 +356,6 @@ async fn render_one(
                 "images": item.get("imageCount").cloned().unwrap_or(json!(0)),
                 "reasoning": match job.opts.reasoning {
                     ReasoningMode::Keep => "keep",
-                    ReasoningMode::MergeContent => "merge_content",
                     ReasoningMode::Drop => "drop",
                 },
                 "imagesMode": match job.opts.images {
