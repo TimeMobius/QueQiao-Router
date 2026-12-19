@@ -151,8 +151,11 @@ pub async fn access_log_middleware(
                 }
             })
             .unwrap_or_else(|| "-".to_string());
+        // Quote user-controlled fields with `{:?}` so quotes, backslashes and
+        // control characters cannot corrupt the quoted log format. The error-log
+        // reader parses these fields as Rust Debug strings.
         let mut log_line = format!(
-            "{} - - [{}] \"{} {} {:?}\" {} {} \"-\" \"{}\" {:.3}s \"{}\" \"{}\" {:?}",
+            "{} - - [{}] \"{} {} {:?}\" {} {} \"-\" {:?} {:.3}s {:?} {:?} {:?}",
             client_ip,
             time_str,
             method,
@@ -184,7 +187,7 @@ pub async fn access_log_middleware(
             .unwrap_or_else(|| "-".to_string());
 
         let log_line = format!(
-            "{} - - [{}] \"{} {} {:?}\" {} {} \"-\" \"{}\" {:.3}s \"{}\" \"{}\" {:?}",
+            "{} - - [{}] \"{} {} {:?}\" {} {} \"-\" {:?} {:.3}s {:?} {:?} {:?}",
             client_ip,
             time_str,
             method,

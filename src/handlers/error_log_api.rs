@@ -82,47 +82,65 @@ fn truncate_error(msg: String) -> (String, bool, usize) {
 /// number of bytes consumed so the caller can resume scanning after it.
 fn parse_debug_string(input: &str) -> Option<(String, usize)> {
     let s = input.trim_start();
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'"') {
+    if !s.starts_with('"') {
         return None;
     }
     let mut out = String::new();
     let mut i = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => return Some((out, i + 1)),
-            b'\\' => {
+    while i < s.len() {
+        // Log fields are not guaranteed to be valid Rust Debug strings: old
+        // versions wrote `model`/`user_agent`/API keys verbatim. Always take the
+        // next full character so a raw backslash followed by a multi-byte UTF-8
+        // character cannot leave `i` in the middle of a character (which used
+        // to panic here and, in release builds, abort the whole process).
+        let ch = s.get(i..)?.chars().next()?;
+        match ch {
+            '"' => return Some((out, i + 1)),
+            '\\' => {
                 i += 1;
-                if i >= bytes.len() {
-                    break;
-                }
-                match bytes[i] {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'0' => out.push('\0'),
-                    b'\\' => out.push('\\'),
-                    b'"' => out.push('"'),
-                    b'\'' => out.push('\''),
-                    b'u' => {
-                        if bytes.get(i + 1) == Some(&b'{') {
-                            if let Some(close) = s[i + 2..].find('}') {
-                                let hex = &s[i + 2..i + 2 + close];
+                let escaped = s.get(i..)?.chars().next()?;
+                match escaped {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    'u' => {
+                        // Rust `{:?}` Unicode escape: `\u{...}`. When the
+                        // following character is not `{`, fall back to the
+                        // generic unknown-escape handling below.
+                        if let Some(after_brace) =
+                            s.get(i + 1..).and_then(|rest| rest.strip_prefix('{'))
+                        {
+                            if let Some(close) = after_brace.find('}') {
+                                let hex = &after_brace[..close];
                                 if let Ok(cp) = u32::from_str_radix(hex, 16) {
                                     if let Some(ch) = char::from_u32(cp) {
                                         out.push(ch);
                                     }
                                 }
-                                i = i + 2 + close;
+                                // Skip `u{...}`; all delimiters are ASCII so the
+                                // new index is still a character boundary.
+                                i += 2 + close + 1;
+                                continue;
                             }
                         }
+                        i += 1;
+                        continue;
                     }
-                    other => out.push(other as char),
+                    other => {
+                        // Unknown escape: keep the escaped character and skip
+                        // its full UTF-8 width.
+                        out.push(other);
+                        i += other.len_utf8();
+                        continue;
+                    }
                 }
                 i += 1;
             }
             _ => {
-                let ch = s[i..].chars().next()?;
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -391,7 +409,10 @@ pub async fn error_log_tail(
 
 #[cfg(test)]
 mod tests {
-    use super::{newest_error_log, parse_line, read_tail_lines, truncate_error, MAX_ERROR_BYTES};
+    use super::{
+        newest_error_log, parse_debug_string, parse_line, read_tail_lines, truncate_error,
+        MAX_ERROR_BYTES,
+    };
     use std::fs;
     use std::path::PathBuf;
 
@@ -575,5 +596,54 @@ mod tests {
         let e = parse_line("some totally unexpected system message");
         assert_eq!(e.kind, "unparsed");
         assert_eq!(e.raw, "some totally unexpected system message");
+    }
+
+    #[test]
+    fn parse_debug_string_handles_multibyte_after_unknown_escape() {
+        // Legacy error logs wrote the model verbatim, so a model like `a\中`
+        // produced a quoted field containing a raw backslash followed by a
+        // multi-byte UTF-8 character. The parser must consume the whole
+        // character instead of indexing into its middle.
+        let raw = "\"a\\中\" rest";
+        let (value, consumed) = parse_debug_string(raw).expect("legacy raw field must parse");
+        assert_eq!(value, "a中");
+        assert_eq!(consumed, "\"a\\中\"".len());
+
+        let emoji = "\"\\🙂\"";
+        let (value, consumed) = parse_debug_string(emoji).expect("raw emoji must parse");
+        assert_eq!(value, "🙂");
+        assert_eq!(consumed, emoji.len());
+    }
+
+    #[test]
+    fn parse_debug_string_decodes_escaped_multibyte_model() {
+        // New access-log lines escape model/UA/API keys with `{:?}`; the
+        // parser must round-trip those strings, including backslashes and
+        // multi-byte characters.
+        let escaped = "\"a\\\\中\"";
+        let (value, consumed) = parse_debug_string(escaped).expect("escaped field must parse");
+        assert_eq!(value, "a\\中");
+        assert_eq!(consumed, escaped.len());
+
+        let unicode = "\"\\u{4e2d}\"";
+        let (value, consumed) = parse_debug_string(unicode).expect("unicode escape must parse");
+        assert_eq!(value, "中");
+        assert_eq!(consumed, unicode.len());
+    }
+
+    #[test]
+    fn parsing_error_line_with_raw_multibyte_model_does_not_panic() {
+        let line = r#"127.0.0.1 - - [17/Sep/2026:07:27:02 +0000] "POST /v1/chat/completions HTTP/1.1" 422 - "-" "curl/8.9.1" 0.002s "a\中" "-" "boom""#;
+        let e = parse_line(line);
+        assert_eq!(e.kind, "http_error");
+        assert_eq!(e.model.as_deref(), Some("a中"));
+    }
+
+    #[test]
+    fn parsing_error_line_with_escaped_multibyte_model_round_trips() {
+        let line = r#"127.0.0.1 - - [17/Sep/2026:07:27:02 +0000] "POST /v1/chat/completions HTTP/1.1" 422 - "-" "curl/8.9.1" 0.002s "a\\中" "-" "boom""#;
+        let e = parse_line(line);
+        assert_eq!(e.kind, "http_error");
+        assert_eq!(e.model.as_deref(), Some("a\\中"));
     }
 }
