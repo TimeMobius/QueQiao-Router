@@ -367,6 +367,7 @@ impl StreamAccumulator {
 }
 
 async fn stream_logger_task(
+    shadow: Option<crate::client::joint_shadow::Attempt>,
     mut rx: mpsc::UnboundedReceiver<String>,
     app_state: Arc<AppState>,
     headers: HeaderMap,
@@ -500,6 +501,11 @@ async fn stream_logger_task(
     }
 
     let upstream_error = outcome.get() == STREAM_OUTCOME_UPSTREAM_ERROR;
+    if outcome.get() == STREAM_OUTCOME_COMPLETED && !upstream_error {
+        if let Some(observer) = shadow {
+            observer.complete(captured_usage.as_ref());
+        }
+    }
     // v6.5：流式请求在最终 usage 到达后回写一次缓存校准；失败流不污染索引。
     if !upstream_error {
         if cache_weave::is_active() {
@@ -903,9 +909,11 @@ pub async fn process_streaming_response(
     let stream_start_time = Instant::now();
     let outcome = StreamOutcome::new();
     let outcome_for_logger = outcome.clone();
+    let shadow = crate::client::joint_shadow::take();
 
     tokio::spawn(async move {
         stream_logger_task(
+            shadow,
             rx,
             app_state_clone,
             headers_clone,
