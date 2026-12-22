@@ -1102,6 +1102,7 @@ fn ensure_prober() {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            super::joint_shadow::research::init(&handle);
             handle.spawn(prober_loop());
         }
     }
@@ -1158,6 +1159,12 @@ async fn prober_loop() {
                             let prev_snap = ENGINE.get(&target.name).map(|s| *s);
                             let snapshot =
                                 build_snapshot(&raw, previous.get(&target.name), prev_snap, rtt_ms);
+                            super::joint_shadow::research::sample(
+                                &target.name,
+                                raw.running,
+                                raw.waiting,
+                                raw.kv_usage,
+                            );
                             if snapshot.available || snapshot.proxy {
                                 ENGINE.insert(target.name.clone(), snapshot);
                                 previous.insert(target.name.clone(), (raw, Instant::now()));

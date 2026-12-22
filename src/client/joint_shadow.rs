@@ -38,6 +38,8 @@
 //! Compare joint_shadow and joint_shadow_completed events by id. Suggestions
 //! do not acquire breaker leases. Only real attempts contribute history.
 //! Do not infer counterfactual latency or realized savings from shadow logs.
+#[path = "research.rs"]
+pub(crate) mod research;
 use super::cache_weave;
 use crate::config::types::ClientConfig;
 use axum::http::HeaderMap;
@@ -316,10 +318,16 @@ static STATES: Lazy<Mutex<HashMap<String, State>>> = Lazy::new(Default::default)
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 tokio::task_local! {
+    static RESEARCH: bool;
     static ATTEMPT: Cell<Option<Attempt>>;
 }
 
 pub(crate) async fn observe<F: Future>(clients: &[ClientConfig], model: &str, f: F) -> F::Output {
+    if research::enabled(clients, model) {
+        return RESEARCH
+            .scope(true, ATTEMPT.scope(Cell::new(None), f))
+            .await;
+    }
     if let Some(p) = POLICY.as_ref() {
         if p.model == model
             && clients.len() == p.profiles.len()
@@ -333,7 +341,9 @@ pub(crate) async fn observe<F: Future>(clients: &[ClientConfig], model: &str, f:
 
 pub(crate) fn begin(actual: &str, body: &Value, headers: &HeaderMap) {
     let _ = ATTEMPT.try_with(|slot| {
-        if let Some(policy) = POLICY.as_ref() {
+        if RESEARCH.try_with(|flag| *flag).unwrap_or(false) {
+            slot.set(research::begin(actual, body, headers));
+        } else if let Some(policy) = POLICY.as_ref() {
             if let Some(req) = prefix(body, headers, policy.bytes_per_token) {
                 slot.set(evaluate(policy, actual, req));
             }
@@ -378,6 +388,7 @@ fn evaluate(policy: &Policy, actual: &str, req: Prefix) -> Option<Attempt> {
     }
     Some(Attempt {
         actual: actual.to_owned(),
+        research_tokens: None,
         id,
     })
 }
@@ -388,12 +399,24 @@ pub(crate) fn take() -> Option<Attempt> {
 
 pub(crate) struct Attempt {
     actual: String,
+    research_tokens: Option<usize>,
     id: u64,
 }
 impl Attempt {
+    pub(crate) fn first_content(&self) {
+        if self.research_tokens.is_some() {
+            research::visible(self.id)
+        }
+    }
     pub(crate) fn complete(self, usage: Option<&Value>) {
         let cached = usage.and_then(cache_weave::cached_tokens_from_usage);
         let prompt = usage.and_then(|u| u["prompt_tokens"].as_u64());
+        if let Some(expected) = self.research_tokens {
+            let verified = prompt == Some(expected as u64);
+            research::finish(self.id, verified);
+            tracing::info!(id = self.id, verified, ?cached, ?prompt, "shadow_completed");
+            return;
+        }
         if let Ok(mut states) = STATES.lock() {
             if let Some(state) = states.get_mut(&self.actual) {
                 if let Some(prefix) = state.pending.remove(&self.id) {
@@ -410,6 +433,10 @@ impl Attempt {
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
+        if self.research_tokens.is_some() {
+            research::finish(self.id, false);
+            return;
+        }
         if let Ok(mut states) = STATES.lock() {
             if let Some(state) = states.get_mut(&self.actual) {
                 state.pending.remove(&self.id);
@@ -545,6 +572,7 @@ profiles:
             .scope(
                 Cell::new(Some(Attempt {
                     actual: name.into(),
+                    research_tokens: None,
                     id,
                 })),
                 async { 503 },

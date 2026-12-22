@@ -1,0 +1,627 @@
+//! Frozen research observers for a named pair, ordered [small, large].
+//! See research.md for provenance, input contract and abstention rules.
+use super::{
+    cache_weave, interpolate, probability, valid_curve, ClientConfig, HeaderMap, Key, NEXT,
+};
+use once_cell::sync::{Lazy, OnceCell};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Mutex,
+    time::Instant,
+};
+
+#[derive(Deserialize)]
+struct Model {
+    zero_queue: bool,
+    // Feature, coefficient, reference scale, observed min and max.
+    terms: Vec<(String, f64, f64, f64, f64)>,
+}
+impl Model {
+    fn score(&self, n: f64, q: f64, p: Option<f64>) -> Option<f64> {
+        if !n.is_finite() || !q.is_finite() || n < 0. || q < 0. || (self.zero_queue && q != 0.) {
+            return None;
+        }
+        let mut sum = 0.;
+        for (feature, w, s, min, max) in &self.terms {
+            let x = match feature.as_str() {
+                "running_requests" => n,
+                "waiting_requests" => q,
+                "recent_tpot_seconds" => p?,
+                "total_count" => n + q,
+                _ => return None,
+            };
+            if !(*min..=*max).contains(&x) {
+                return None;
+            }
+            sum += w * (x / s).ln_1p();
+        }
+        Some(100. * sum)
+    }
+}
+#[derive(Deserialize)]
+struct Forecast {
+    intercept: f64,
+    weights: [f64; 5],
+    mean: [f64; 5],
+    scale: [f64; 5],
+    threshold: f64,
+}
+#[derive(Deserialize)]
+struct Calibration {
+    models: HashMap<String, Model>,
+    forecast: Forecast,
+    bins: [usize; 9],
+    p: [[f64; 9]; 3],
+}
+static DATA: Lazy<Calibration> =
+    Lazy::new(|| serde_json::from_str(include_str!("research.json")).expect("bundled calibration"));
+fn prob(turn: usize, lag: usize) -> f64 {
+    let row = match turn {
+        1 => 0,
+        2..=4 => 1,
+        _ => 2,
+    };
+    DATA.p[row][DATA.bins.partition_point(|&v| v <= lag) - 1]
+}
+
+type Sample = [f64; 4];
+fn forecast(h: &[Sample]) -> Option<f64> {
+    if h.len() != 6
+        || h[5][2] != 0.
+        || h.iter().any(|x| {
+            x.iter().any(|v| !v.is_finite()) || x[1] < 0. || x[2] < 0. || !probability(x[3])
+        })
+        || h.windows(2)
+            .any(|w| !(0.5..=1.5).contains(&(w[1][0] - w[0][0])))
+    {
+        return None;
+    }
+    let [_, n, _, kv] = h[5];
+    let x = [
+        n,
+        kv,
+        n - h[0][1],
+        kv - h[0][3],
+        h.iter().map(|s| s[2]).fold(0., f64::max),
+    ];
+    let f = &DATA.forecast;
+    let z = f.intercept
+        + x.iter()
+            .enumerate()
+            .map(|(i, v)| f.weights[i] * (v - f.mean[i]) / f.scale[i])
+            .sum::<f64>();
+    Some(1. / (1. + (-z.clamp(-40., 40.)).exp()))
+}
+static START: Lazy<Instant> = Lazy::new(Instant::now);
+static HIST: Lazy<Mutex<[VecDeque<Sample>; 2]>> = Lazy::new(Default::default);
+pub(crate) fn sample(name: &str, n: Option<f64>, q: Option<f64>, kv: Option<f64>) {
+    let Some(cfg) = CONFIG.as_ref() else { return };
+    let Some(i) = cfg
+        .backends
+        .iter()
+        .position(|b| b.name == name && b.forecast_9b)
+    else {
+        return;
+    };
+    let Ok(mut histories) = HIST.try_lock() else {
+        return;
+    };
+    let h = &mut histories[i];
+    let (Some(n), Some(q), Some(kv)) = (n, q, kv) else {
+        h.clear();
+        return;
+    };
+    if h.len() == 6 {
+        h.pop_front();
+    }
+    h.push_back([START.elapsed().as_secs_f64(), n, q, kv]);
+    if let Some(p) = forecast(h.make_contiguous()) {
+        tracing::info!(
+            name,
+            p,
+            alarm = p >= DATA.forecast.threshold,
+            "shadow_queue_10s"
+        );
+    }
+}
+
+const BLOCK: usize = 1024;
+const LIMIT: usize = 2048;
+#[derive(Clone)]
+struct Prompt {
+    session: Key,
+    turn: usize,
+    tokens: usize,
+    chain: Vec<Key>,
+}
+fn chain(ids: &[u32]) -> Vec<Key> {
+    let mut keys: Vec<Key> = Vec::new();
+    for chunk in ids.chunks_exact(BLOCK) {
+        let mut hash = Sha256::new();
+        if let Some(prev) = keys.last() {
+            hash.update(prev)
+        }
+        for id in chunk {
+            hash.update(id.to_be_bytes())
+        }
+        keys.push(hash.finalize().into());
+    }
+    keys
+}
+
+struct Event {
+    id: u64,
+    r: usize,
+    session: Key,
+    turn: usize,
+    blocks: usize,
+    last: Option<Key>,
+    debit: usize,
+    visible: bool,
+    done: bool,
+}
+#[derive(Default)]
+struct History {
+    events: VecDeque<Event>,
+    volume: [usize; 2],
+    // Retain completion order independently from dispatch order.
+    completed: VecDeque<(usize, Key, Key, usize)>,
+    index: usize,
+}
+#[derive(Debug)]
+struct Scores {
+    matches: [usize; 2],
+    greedy: usize,
+    protect: bool,
+    gain: [f64; 2],
+    own: [f64; 2],
+    loss: f64,
+    pending: [usize; 2],
+    counts: [usize; 2],
+    work: [usize; 2],
+    fixed: [f64; 2],
+    dynamic: [f64; 2],
+    first: [f64; 2],
+    tokens: [f64; 2],
+}
+fn winner(scores: [f64; 2]) -> usize {
+    usize::from(scores[1] >= scores[0])
+}
+impl History {
+    fn score(&self, p: &Prompt, waiting: [f64; 2]) -> Scores {
+        let mut matches = [0; 2];
+        let valid = &p.chain[..(p.tokens - 1) / BLOCK];
+        let positions: HashMap<_, _> = valid.iter().enumerate().map(|(i, k)| (*k, i + 1)).collect();
+        let mut max_age = 0;
+        let mut active = HashSet::new();
+        for &(r, sid, k, stamp) in self.completed.iter().rev() {
+            let age = self.volume[r] - stamp;
+            if r == 0 {
+                if age >= 48 {
+                    continue;
+                }
+                if sid != p.session && active.insert(sid) {
+                    max_age = max_age.max(age)
+                }
+            }
+            if let Some(&pos) = positions.get(&k) {
+                matches[r] = matches[r].max(pos)
+            }
+        }
+        let greedy = if matches[0] == matches[1] {
+            self.index % 2
+        } else {
+            usize::from(matches[1] > matches[0])
+        };
+        let added = p.chain.len() - matches[0];
+        let protect = max_age > 0 && added > 0 && max_age + added > 44;
+        let mut possible = [0; 2];
+        let mut pending = [0; 2];
+        let mut counts = [0; 2];
+        let mut work = [0; 2];
+        let mut pressure = 0;
+        let mut last = Vec::new();
+        let mut seen = HashSet::new();
+        let mut own = [0.; 2];
+        for (lag, e) in self.events.iter().rev().enumerate() {
+            let r = e.r;
+            if seen.insert(e.session) {
+                if e.session == p.session {
+                    own[r] = 0.5 * prob(p.turn, 0)
+                } else if r == 0 && e.blocks > 0 {
+                    last.push((lag, e, pressure + e.blocks))
+                }
+            }
+            if r == 0 {
+                pressure += e.blocks
+            }
+            if !e.done {
+                pending[r] += 1;
+                if e.blocks > 0
+                    && e.blocks <= p.chain.len()
+                    && e.last == Some(p.chain[e.blocks - 1])
+                {
+                    possible[r] = possible[r].max(e.blocks);
+                }
+                if !e.visible {
+                    counts[r] += 1;
+                    work[r] += e.debit
+                }
+            }
+        }
+        let gain = [0, 1].map(|r| (matches[r] as f64).max(0.75 * possible[r] as f64));
+        let d = (p.chain.len() as f64 - gain[0]).max(0.);
+        let mut loss = 0.;
+        for (lag, e, z) in last {
+            let z = z as f64;
+            if z < 48. && z + d > 44. && d > 0. {
+                loss += prob(e.turn, lag) * e.blocks as f64 * ((z + d).min(48.) - z.max(44.)) / 4.;
+            }
+        }
+        let load = [0, 1].map(|r| pending[r] as f64 + waiting[r]);
+        let denom = (load[0] + load[1]).clamp(2., 8.);
+        let base = [0, 1].map(|r| gain[r] + own[r]);
+        let score = |v: [usize; 2], scale: f64| {
+            [0, 1].map(|r| base[r] - (v[r] as f64 / scale + waiting[r]) / 8. - [loss, 0.][r])
+        };
+        Scores {
+            matches,
+            greedy,
+            protect,
+            gain,
+            own,
+            loss,
+            pending,
+            counts,
+            work,
+            fixed: score(pending, 1.),
+            dynamic: [0, 1].map(|r| base[r] - [loss, 0.][r] - load[r] / denom),
+            first: score(counts, 1.),
+            tokens: score(work, BLOCK as f64),
+        }
+    }
+
+    fn dispatch(&mut self, id: u64, r: usize, p: &Prompt, gain: f64) {
+        if self.events.len() == LIMIT {
+            self.events.pop_front();
+        }
+        self.index += 1;
+        self.events.push_back(Event {
+            id,
+            r,
+            session: p.session,
+            turn: p.turn,
+            blocks: p.chain.len(),
+            last: p.chain.last().copied(),
+            debit: p
+                .tokens
+                .saturating_sub((BLOCK as f64 * gain) as usize)
+                .max(1),
+            visible: false,
+            done: false,
+        });
+    }
+    fn finish(&mut self, id: u64, success: bool) {
+        let Some(i) = self.events.iter().rposition(|e| e.id == id && !e.done) else {
+            return;
+        };
+        if !success {
+            self.events.remove(i);
+            return;
+        }
+        let e = &mut self.events[i];
+        e.done = true;
+        if let Some(k) = e.last {
+            if self.completed.len() == LIMIT {
+                self.completed.pop_front();
+            }
+            self.completed
+                .push_back((e.r, e.session, k, self.volume[e.r]));
+            self.volume[e.r] += e.blocks;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backend {
+    name: String,
+    preset: String,
+    #[serde(default)]
+    forecast_9b: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gate {
+    risk: [Vec<[f64; 2]>; 2],
+    ceiling: f64,
+    slack: f64,
+}
+impl Gate {
+    fn joint(&self, load: [Option<f64>; 2], scores: [f64; 2]) -> Option<usize> {
+        let a = interpolate(&self.risk[0], load[0]?)?;
+        let b = interpolate(&self.risk[1], load[1]?)?;
+        if a.min(b) > self.ceiling {
+            return None;
+        }
+        let limit = self.ceiling.min(a.min(b) + self.slack);
+        Some(if a > limit {
+            1
+        } else if b > limit {
+            0
+        } else {
+            winner(scores)
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    model: String,
+    backends: [Backend; 2],
+    manifest: Option<String>,
+    gate: Option<Gate>,
+}
+static CONFIG: Lazy<Option<Config>> = Lazy::new(|| {
+    let raw = std::env::var("QUEQIAO_RESEARCH_SHADOW").ok()?;
+    let cfg = serde_yaml::from_str::<Config>(&raw).ok().filter(|c| {
+        !c.model.is_empty()
+            && c.backends[0].name != c.backends[1].name
+            && c.backends
+                .iter()
+                .all(|b| !b.name.is_empty() && DATA.models.contains_key(&b.preset))
+            && c.gate.as_ref().is_none_or(|g| {
+                probability(g.ceiling)
+                    && probability(g.slack)
+                    && g.risk.iter().all(|v| valid_curve(v))
+            })
+    });
+    if cfg.is_none() {
+        tracing::warn!("invalid research shadow configuration")
+    }
+    cfg
+});
+
+#[derive(Deserialize)]
+struct Row {
+    body: Value,
+    session: String,
+    turn: usize,
+    ids: Vec<u32>,
+}
+fn fingerprint(body: &Value) -> Option<Key> {
+    body["messages"].as_array()?;
+    let mut h = Sha256::new();
+    for k in [
+        "model",
+        "messages",
+        "tools",
+        "chat_template",
+        "chat_template_kwargs",
+        "documents",
+        "add_generation_prompt",
+        "continue_final_message",
+        "tool_choice",
+        "parallel_tool_calls",
+        "reasoning_effort",
+    ] {
+        h.update(serde_json::to_vec(&body[k]).ok()?);
+    }
+    Some(h.finalize().into())
+}
+fn manifest(path: &str) -> Option<HashMap<Key, Prompt>> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    const MAX: u64 = 64 * 1024 * 1024;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut map = HashMap::new();
+    for line in BufReader::new(file.take(MAX + 1)).lines() {
+        let row: Row = serde_json::from_str(&line.ok()?).ok()?;
+        if row.session.is_empty()
+            || row.turn == 0
+            || row.ids.is_empty()
+            || row.ids.len() > 262144
+            || map.len() >= 65536
+        {
+            return None;
+        }
+        let p = Prompt {
+            session: Sha256::digest(row.session).into(),
+            turn: row.turn,
+            tokens: row.ids.len(),
+            chain: chain(&row.ids),
+        };
+        if map.insert(fingerprint(&row.body)?, p).is_some() {
+            return None;
+        }
+    }
+    (!map.is_empty()).then_some(map)
+}
+static INPUT: OnceCell<HashMap<Key, Prompt>> = OnceCell::new();
+static STATE: Lazy<Mutex<History>> = Lazy::new(Default::default);
+pub(crate) fn init(handle: &tokio::runtime::Handle) {
+    if let Some(path) = CONFIG.as_ref().and_then(|c| c.manifest.clone()) {
+        handle.spawn_blocking(move || match manifest(&path) {
+            Some(map) => {
+                tracing::info!(rows = map.len(), "shadow_manifest_ready");
+                let _ = INPUT.set(map);
+            }
+            None => tracing::warn!("invalid research manifest; load observation only"),
+        });
+    }
+}
+pub(super) fn enabled(clients: &[ClientConfig], model: &str) -> bool {
+    CONFIG.as_ref().is_some_and(|cfg| {
+        cfg.model == model
+            && clients.len() == 2
+            && cfg
+                .backends
+                .iter()
+                .all(|b| clients.iter().any(|c| c.name == b.name))
+    })
+}
+fn lookup(body: &Value, headers: &HeaderMap) -> Option<Prompt> {
+    let mut p = INPUT.get()?.get(&fingerprint(body)?)?.clone();
+    let mut h = Sha256::new();
+    for name in ["authorization", "x-api-key", "x-tenant-id"] {
+        let v = headers.get(name).map(|x| x.as_bytes()).unwrap_or_default();
+        h.update((v.len() as u64).to_be_bytes());
+        h.update(v);
+    }
+    for k in ["cache_salt", "prompt_cache_key"] {
+        h.update(serde_json::to_vec(&body[k]).ok()?);
+    }
+    let bind = |key: &mut Key| {
+        let mut d = h.clone();
+        d.update(*key);
+        *key = d.finalize().into()
+    };
+    bind(&mut p.session);
+    p.chain.iter_mut().for_each(bind);
+    Some(p)
+}
+
+pub(super) fn begin(actual: &str, body: &Value, headers: &HeaderMap) -> Option<super::Attempt> {
+    let cfg = CONFIG.as_ref()?;
+    let r = cfg.backends.iter().position(|b| b.name == actual)?;
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let snapshots = [0, 1].map(|j| cache_weave::shadow_metrics(&cfg.backends[j].name));
+    let load = [0, 1].map(|j| {
+        let (n, q, p) = snapshots[j]?;
+        DATA.models[&cfg.backends[j].preset].score(n, q, p)
+    });
+    tracing::info!(id, actual, ?load, ?snapshots, "shadow_load");
+    let Some(p) = lookup(body, headers) else {
+        tracing::info!(id, "shadow_no_token_record");
+        return None;
+    };
+    let Ok(mut state) = STATE.try_lock() else {
+        tracing::info!(id, "shadow_history_busy");
+        return None;
+    };
+    if state.events.len() == LIMIT && state.events.front().is_some_and(|e| !e.done) {
+        tracing::warn!(id, "shadow_history_busy");
+        return None;
+    }
+    // Gain and debit are independent of waiting. Preserve observed attempts
+    // during metrics gaps but never publish scores using a fabricated queue.
+    let waiting = snapshots.map(|s| s.map_or(0., |v| v.1));
+    let s = state.score(&p, waiting);
+    state.dispatch(id, r, &p, s.gain[r]);
+    drop(state);
+    if snapshots.iter().all(Option::is_some) && waiting.iter().all(|v| v.is_finite() && *v >= 0.) {
+        let joint = cfg.gate.as_ref().and_then(|g| g.joint(load, s.tokens));
+        tracing::info!(id,actual,?joint,greedy=s.greedy,protected=if s.protect{1}else{s.greedy},matches=?s.matches,
+            gain=?s.gain,own=?s.own,loss=s.loss,pending=?s.pending,counts=?s.counts,work=?s.work,
+            scores=?[s.fixed,s.dynamic,s.first,s.tokens],suggestions=?[s.fixed,s.dynamic,s.first,s.tokens].map(winner),"shadow_reuse");
+    } else {
+        tracing::info!(id, "shadow_queue_unavailable")
+    }
+    Some(super::Attempt {
+        actual: actual.into(),
+        id,
+        research_tokens: Some(p.tokens),
+    })
+}
+pub(super) fn visible(id: u64) {
+    if let Ok(mut state) = STATE.lock() {
+        if let Some(e) = state.events.iter_mut().rev().find(|e| e.id == id) {
+            e.visible = true;
+        }
+    }
+}
+pub(super) fn finish(id: u64, success: bool) {
+    if let Ok(mut state) = STATE.lock() {
+        state.finish(id, success)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frozen_scores_and_domain() {
+        let m = &DATA.models["N_Q_TPOT"];
+        assert!((m.score(15., 3., Some(0.1)).unwrap() - 123.49285002424834).abs() < 1e-10);
+        assert!(m.score(15., 10., Some(0.1)).is_none());
+        assert!(m.score(15., 0., None).is_none());
+        assert!(DATA.models["B"].score(50., 1., Some(0.05)).is_none());
+        assert!(
+            (DATA.models["N_plus_Q"].score(16., 3., None).unwrap() - 140.8012317674387).abs()
+                < 1e-10
+        );
+        let mut h = std::array::from_fn::<_, 6, _>(|i| {
+            [i as f64, (10 + i) as f64, 0., 0.05 + i as f64 / 1000.]
+        });
+        assert!((forecast(&h).unwrap() - 5.727983185872364e-6).abs() < 1e-14);
+        h[5][2] = 1.;
+        assert!(forecast(&h).is_none());
+        h[5] = [13., 15., 0., 0.055];
+        assert!(forecast(&h).is_none());
+    }
+    #[test]
+    fn work_and_prefix_lifetimes() {
+        let mut h = History::default();
+        let mut p = Prompt {
+            session: [1; 32],
+            tokens: 1024,
+            turn: 1,
+            chain: chain(&[0; 1024]),
+        };
+        assert_eq!(
+            p.chain[0],
+            [
+                173, 127, 172, 178, 88, 111, 198, 233, 102, 192, 4, 215, 209, 209, 107, 2, 79, 88,
+                5, 255, 124, 180, 124, 122, 133, 218, 189, 139, 72, 137, 44, 167
+            ]
+        );
+        h.dispatch(1, 0, &p, 0.);
+        let s = h.score(&p, [0.; 2]);
+        assert_eq!(s.gain, [0.75, 0.]);
+        assert_eq!(s.work, [1024, 0]);
+        h.events[0].visible = true;
+        let s = h.score(&p, [0.; 2]);
+        assert_eq!(s.pending, [1, 0]);
+        assert_eq!(s.work, [0, 0]);
+        h.finish(1, true);
+        assert_eq!(h.score(&p, [0.; 2]).matches, [0, 0]);
+        p.tokens += 1;
+        assert_eq!(h.score(&p, [0.; 2]).matches, [1, 0]);
+        h.dispatch(2, 1, &p, 0.);
+        h.finish(2, false);
+        h.volume[0] = 48;
+        assert_eq!(h.score(&p, [0.; 2]).matches, [0, 0]);
+    }
+    #[test]
+    fn loss_and_gate() {
+        let mut h = History::default();
+        let mut p = Prompt {
+            session: [0; 32],
+            tokens: 44 * BLOCK,
+            turn: 1,
+            chain: vec![[1; 32]; 44],
+        };
+        h.dispatch(1, 0, &p, 0.);
+        p.session = [2; 32];
+        p.tokens = 2 * BLOCK;
+        p.chain = vec![[2; 32]; 2];
+        let s = h.score(&p, [0.; 2]);
+        assert!((s.loss - 22. * 0.7955094805822636).abs() < 1e-10);
+        assert_eq!(prob(5, 128), DATA.p[2][8]);
+        let g = Gate {
+            risk: [0, 1].map(|_| vec![[0., 0.], [100., 1.]]),
+            ceiling: 0.5,
+            slack: 0.1,
+        };
+        assert_eq!(g.joint([Some(20.), Some(42.)], [0., 9.]), Some(0));
+        assert_eq!(g.joint([Some(20.), Some(22.)], [0., 9.]), Some(1));
+        assert_eq!(g.joint([None, Some(22.)], [0., 9.]), None);
+        assert_eq!(g.joint([Some(60.), Some(70.)], [0., 9.]), None);
+    }
+}
