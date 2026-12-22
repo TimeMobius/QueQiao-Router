@@ -390,6 +390,7 @@ async fn stream_logger_task(
     let mut _ttft_recorded = false;
     let mut ttft_secs: Option<f64> = None;
     let mut stream_failed = false;
+    let mut visible = false;
 
     while let Some(chunk_str) = rx.recv().await {
         // The upstream SSE stream terminated with an error; record the request
@@ -408,6 +409,18 @@ async fn stream_logger_task(
             }
         };
 
+        if !visible
+            && shadow.is_some()
+            && chunk
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        {
+            visible = true;
+            if let Some(attempt) = shadow.as_ref() {
+                attempt.first_content();
+            }
+        }
         if first_chunk.is_none() {
             first_chunk = Some(chunk.clone());
             // Record TTFT on first chunk with any delta (not just non-empty content)
