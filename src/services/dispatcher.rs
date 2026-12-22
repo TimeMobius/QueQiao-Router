@@ -475,7 +475,8 @@ impl DispatcherService {
 
             let result = {
                 let mut cb = request_callback.lock().await;
-                cb(client, model_name).await
+                crate::client::joint_shadow::observe(clients, model_name, cb(client, model_name))
+                    .await
             };
 
             match result {
