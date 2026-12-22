@@ -395,6 +395,7 @@ async fn stream_logger_task(
         // The upstream SSE stream terminated with an error; record the request
         // as unsuccessful but do not treat the sentinel as stream content.
         if chunk_str == STREAM_UPSTREAM_ERROR_SENTINEL {
+            feedback.cancel();
             stream_failed = true;
             continue;
         }
@@ -403,6 +404,7 @@ async fn stream_logger_task(
         let chunk: Value = match serde_json::from_str(&chunk_str) {
             Ok(v) => v,
             Err(e) => {
+                feedback.cancel();
                 error!("Failed to deserialize chunk in logger task: {}", e);
                 continue;
             }
@@ -502,8 +504,10 @@ async fn stream_logger_task(
     }
 
     let upstream_error = outcome.get() == STREAM_OUTCOME_UPSTREAM_ERROR;
-    if outcome.get() == STREAM_OUTCOME_COMPLETED && !upstream_error {
+    if outcome.get() == STREAM_OUTCOME_COMPLETED && !stream_failed {
         feedback.complete(captured_usage.as_ref());
+    } else {
+        feedback.cancel();
     }
     // v6.5：流式请求在最终 usage 到达后回写一次缓存校准；失败流不污染索引。
     if !upstream_error {
