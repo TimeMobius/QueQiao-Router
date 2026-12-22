@@ -386,7 +386,7 @@ async fn dispatch_request(
 
     let request_body = build_request_body_generic(payload, client_config, payload.is_streaming());
     if is_chat {
-        crate::client::joint_shadow::begin(&client_config.name, &request_body, headers);
+        crate::client::feedback::begin(&client_config.name, &request_body, headers);
     }
     let is_streaming = payload.is_streaming();
 
@@ -581,9 +581,7 @@ async fn process_non_streaming_response(
             .await;
         });
 
-        if let Some(shadow) = crate::client::joint_shadow::take() {
-            shadow.complete(response_body.get("usage"));
-        }
+        crate::client::feedback::take().complete(response_body.get("usage"));
         if let Some(usage) = response_body.get("usage") {
             // v6.5：把上游真实 cached_tokens 回写给 CacheWeave 的缓存索引。
             // 只在这一处调用；路由/策略内部状态仍完全封装在 cache_weave 模块。

@@ -367,7 +367,7 @@ impl StreamAccumulator {
 }
 
 async fn stream_logger_task(
-    shadow: Option<crate::client::joint_shadow::Attempt>,
+    mut feedback: crate::client::feedback::Token,
     mut rx: mpsc::UnboundedReceiver<String>,
     app_state: Arc<AppState>,
     headers: HeaderMap,
@@ -390,7 +390,6 @@ async fn stream_logger_task(
     let mut _ttft_recorded = false;
     let mut ttft_secs: Option<f64> = None;
     let mut stream_failed = false;
-    let mut visible = false;
 
     while let Some(chunk_str) = rx.recv().await {
         // The upstream SSE stream terminated with an error; record the request
@@ -409,18 +408,7 @@ async fn stream_logger_task(
             }
         };
 
-        if !visible
-            && shadow.is_some()
-            && chunk
-                .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        {
-            visible = true;
-            if let Some(attempt) = shadow.as_ref() {
-                attempt.first_content();
-            }
-        }
+        feedback.chunk(&chunk);
         if first_chunk.is_none() {
             first_chunk = Some(chunk.clone());
             // Record TTFT on first chunk with any delta (not just non-empty content)
@@ -515,9 +503,7 @@ async fn stream_logger_task(
 
     let upstream_error = outcome.get() == STREAM_OUTCOME_UPSTREAM_ERROR;
     if outcome.get() == STREAM_OUTCOME_COMPLETED && !upstream_error {
-        if let Some(observer) = shadow {
-            observer.complete(captured_usage.as_ref());
-        }
+        feedback.complete(captured_usage.as_ref());
     }
     // v6.5：流式请求在最终 usage 到达后回写一次缓存校准；失败流不污染索引。
     if !upstream_error {
@@ -922,11 +908,11 @@ pub async fn process_streaming_response(
     let stream_start_time = Instant::now();
     let outcome = StreamOutcome::new();
     let outcome_for_logger = outcome.clone();
-    let shadow = crate::client::joint_shadow::take();
+    let feedback = crate::client::feedback::take();
 
     tokio::spawn(async move {
         stream_logger_task(
-            shadow,
+            feedback,
             rx,
             app_state_clone,
             headers_clone,
