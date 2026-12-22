@@ -15,8 +15,34 @@ pub(crate) struct Token {
     inner: Option<Box<dyn Completion>>,
     visible: bool,
 }
+fn failed(response: &Value) -> bool {
+    response.get("error").is_some_and(|v| !v.is_null())
+        || response
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| {
+                choices
+                    .iter()
+                    .any(|c| c.get("finish_reason").and_then(Value::as_str) == Some("error"))
+            })
+}
 impl Token {
+    pub(crate) fn response(self, body: &Value) {
+        if self.inner.is_some() && !failed(body) {
+            self.complete(body.get("usage"))
+        }
+    }
+    pub(crate) fn cancel(&mut self) {
+        self.inner = None
+    }
+
     pub(crate) fn chunk(&mut self, chunk: &Value) {
+        // Some upstreams return HTTP 200 and terminate with an SSE error
+        // followed by [DONE]. A later usage event must not re-arm this token.
+        if self.inner.is_some() && failed(chunk) {
+            self.cancel();
+            return;
+        }
         if let Some(a) = &self.inner {
             if !self.visible
                 && chunk
@@ -36,18 +62,18 @@ impl Token {
     }
 }
 tokio::task_local! {
- static OBSERVER:Observer;
+ static OBSERVER:Option<Observer>;
  static CURRENT:Cell<Token>;
 }
 pub(crate) async fn scope<F: Future>(observer: Option<Observer>, f: F) -> F::Output {
-    if let Some(o) = observer {
-        OBSERVER.scope(o, f).await
+    if observer.is_some() || OBSERVER.try_with(|_| ()).is_ok() {
+        OBSERVER.scope(observer, f).await
     } else {
         f.await
     }
 }
 pub(crate) async fn attempt<F: Future>(f: F) -> F::Output {
-    if OBSERVER.try_with(|_| ()).is_ok() {
+    if OBSERVER.try_with(Option::is_some).unwrap_or(false) || CURRENT.try_with(|_| ()).is_ok() {
         CURRENT.scope(Cell::default(), f).await
     } else {
         f.await
@@ -55,7 +81,10 @@ pub(crate) async fn attempt<F: Future>(f: F) -> F::Output {
 }
 pub(crate) fn begin(name: &str, body: &Value, headers: &HeaderMap) {
     let _ = CURRENT.try_with(|slot| {
-        let inner = OBSERVER.try_with(|f| f(name, body, headers)).ok().flatten();
+        let inner = OBSERVER
+            .try_with(|f| f.as_ref()?(name, body, headers))
+            .ok()
+            .flatten();
         slot.set(Token {
             inner,
             visible: false,
@@ -120,5 +149,51 @@ mod tests {
         token.complete(Some(&serde_json::json!({"prompt_tokens":42})));
         assert_eq!(n.load(Ordering::Relaxed), 2);
         assert!(take().inner.is_none());
+    }
+
+    #[test]
+    fn errors_never_complete_even_with_usage() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let token = || Token {
+            inner: Some(Box::new(Count(count.clone()))),
+            visible: false,
+        };
+        let usage = serde_json::json!({"prompt_tokens":42});
+        for response in [
+            serde_json::json!({"error":{"message":"failure"},"usage":usage}),
+            serde_json::json!({"choices":[{"finish_reason":"error"}],"usage":usage}),
+        ] {
+            token().response(&response);
+            let mut t = token();
+            t.chunk(&response);
+            t.chunk(&serde_json::json!({"choices":[{"delta":{"content":"late"}}]}));
+            t.complete(Some(&usage));
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        token().response(&serde_json::json!({"error":null,"usage":usage}));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+    #[tokio::test]
+    async fn nested_disabled_scope_does_not_borrow_outer_attempt() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let m = n.clone();
+        let observer: Observer = Arc::new(move |_, _, _| Some(Box::new(Count(m.clone()))));
+        scope(
+            Some(observer),
+            attempt(async {
+                begin("outer", &Value::Null, &HeaderMap::new());
+                scope(
+                    None,
+                    attempt(async {
+                        begin("inner", &Value::Null, &HeaderMap::new());
+                        assert!(take().inner.is_none());
+                    }),
+                )
+                .await;
+                take().complete(Some(&serde_json::json!({"prompt_tokens":42})));
+            }),
+        )
+        .await;
+        assert_eq!(n.load(Ordering::Relaxed), 1);
     }
 }

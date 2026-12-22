@@ -19,6 +19,29 @@ use std::{
     },
 };
 type Key = [u8; 32];
+// Bind both observers to the same final upstream template. Length framing
+// keeps adjacent JSON scalars from producing ambiguous digest inputs.
+fn template_key(body: &Value) -> Option<Key> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for name in [
+        "model",
+        "tools",
+        "chat_template",
+        "chat_template_kwargs",
+        "documents",
+        "add_generation_prompt",
+        "continue_final_message",
+        "tool_choice",
+        "parallel_tool_calls",
+        "reasoning_effort",
+    ] {
+        let bytes = serde_json::to_vec(&body[name]).ok()?;
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    Some(hash.finalize().into())
+}
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +72,12 @@ impl Runtime {
         tracing::warn!(total, reason, "joint_cache_dropped");
     }
     fn begin(self: &Arc<Self>, actual: &str, body: &Value, headers: &HeaderMap) -> Option<Attempt> {
+        // A forecast or a load-only profile can still operate with prefix caching off.
+        if (self.spec.estimated.is_some() || self.input.is_some()) && self.metrics.cache_disabled()
+        {
+            self.skipped("prefix_cache_disabled");
+            return None;
+        }
         if let Some(cfg) = &self.spec.research {
             return research::begin(self, cfg, actual, body, headers);
         }
@@ -131,6 +160,7 @@ pub(crate) fn order(
 struct Attempt {
     runtime: Arc<Runtime>,
     actual: String,
+    settled: bool,
     research_tokens: Option<usize>,
     id: u64,
 }
@@ -140,7 +170,7 @@ impl feedback::Completion for Attempt {
             research::visible(&self.runtime, self.id)
         }
     }
-    fn complete(self: Box<Self>, usage: Option<&Value>) {
+    fn complete(mut self: Box<Self>, usage: Option<&Value>) {
         let cached = usage.and_then(feedback::cached_tokens_from_usage);
         let prompt = usage.and_then(|u| u["prompt_tokens"].as_u64());
         if let Some(expected) = self.research_tokens {
@@ -151,10 +181,14 @@ impl feedback::Completion for Attempt {
             estimated::finish(&self, Some((prompt, cached)));
             tracing::info!(id = self.id, ?cached, ?prompt, "joint_shadow_completed");
         }
+        self.settled = true;
     }
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
         if self.research_tokens.is_some() {
             research::finish(&self.runtime, self.id, false)
         } else {

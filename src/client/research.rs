@@ -40,6 +40,8 @@ impl Model {
 }
 #[derive(Deserialize)]
 struct Forecast {
+    history_samples: usize,
+    horizon_seconds: u64,
     intercept: f64,
     weights: [f64; 5],
     mean: [f64; 5],
@@ -62,6 +64,8 @@ pub(super) fn calibration() -> Result<&'static Calibration, &'static str> {
         if d.bins[0] != 0
             || !d.bins.windows(2).all(|w| w[0] < w[1])
             || !d.p.iter().flatten().copied().all(probability)
+            || f.history_samples != 6
+            || f.horizon_seconds != 10
             || !probability(f.threshold)
             || !f.scale.iter().all(|s| *s > 0.)
             || d.models.is_empty()
@@ -417,23 +421,13 @@ struct Row {
     ids: Vec<u32>,
 }
 fn fingerprint(body: &Value) -> Option<Key> {
-    body["messages"].as_array()?;
-    let mut h = Sha256::new();
-    for k in [
-        "model",
-        "messages",
-        "tools",
-        "chat_template",
-        "chat_template_kwargs",
-        "documents",
-        "add_generation_prompt",
-        "continue_final_message",
-        "tool_choice",
-        "parallel_tool_calls",
-        "reasoning_effort",
-    ] {
-        h.update(serde_json::to_vec(&body[k]).ok()?);
+    let messages = body.get("messages")?.as_array()?;
+    if messages.is_empty() {
+        return None;
     }
+    let mut h = Sha256::new();
+    h.update(super::template_key(body)?);
+    h.update(serde_json::to_vec(messages).ok()?);
     Some(h.finalize().into())
 }
 fn manifest(path: &str) -> Option<HashMap<Key, Prompt>> {
@@ -476,7 +470,9 @@ fn lookup(input: &Input, body: &Value, headers: &HeaderMap) -> Option<Prompt> {
         h.update(v);
     }
     for k in ["cache_salt", "prompt_cache_key"] {
-        h.update(serde_json::to_vec(&body[k]).ok()?);
+        let bytes = serde_json::to_vec(&body[k]).ok()?;
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
     }
     let bind = |key: &mut Key| {
         let mut d = h.clone();
@@ -498,17 +494,23 @@ pub(super) fn begin(
     let data = calibration().ok()?;
     let r = cfg.backends.iter().position(|b| b.name == actual)?;
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let prompt = match &rt.input {
+        Some(input) => match lookup(input, body, headers) {
+            Some(p) => Some(p),
+            None => {
+                rt.skipped("no_token_record");
+                return None;
+            }
+        },
+        None => None,
+    };
     let snapshots = [0, 1].map(|j| rt.metrics.get(&cfg.backends[j].name));
     let load = [0, 1].map(|j| {
         let (n, q, p) = snapshots[j]?;
         data.models.get(&cfg.backends[j].preset)?.score(n, q, p)
     });
-    let Some(input) = &rt.input else {
+    let Some(p) = prompt else {
         tracing::info!(id, actual, ?load, ?snapshots, "shadow_load_only");
-        return None;
-    };
-    let Some(p) = lookup(input, body, headers) else {
-        rt.skipped("no_token_record");
         return None;
     };
     let Ok(mut state) = rt.history.try_lock() else {
@@ -535,6 +537,7 @@ pub(super) fn begin(
         tracing::info!(id, "shadow_queue_unavailable")
     }
     Some(super::Attempt {
+        settled: false,
         runtime: rt.clone(),
         actual: actual.into(),
         id,

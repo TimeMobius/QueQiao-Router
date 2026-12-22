@@ -2,18 +2,32 @@
 use super::{research, ClientConfig};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::{Duration, Instant},
 };
 type Values = (f64, f64, Option<f64>);
 #[derive(Default)]
 struct Target {
     last: Mutex<Option<(Instant, Values)>>,
+    disabled: AtomicBool,
     interval: u64,
 }
 #[derive(Default)]
 pub(super) struct Probes(Mutex<HashMap<String, Arc<Target>>>);
 impl Probes {
+    // Never resurrect history collected before the engine disabled caching.
+    // A new config generation starts with empty history and fresh probes.
+    pub(super) fn cache_disabled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|t| t.disabled.load(Ordering::Acquire))
+    }
+
     pub(super) fn get(&self, name: &str) -> Option<Values> {
         let targets = self.0.lock().ok()?;
         let target = targets.get(name)?;
@@ -45,6 +59,7 @@ struct Raw {
     running: Option<f64>,
     waiting: Option<f64>,
     kv: Option<f64>,
+    disabled: bool,
     sum: Option<f64>,
     count: Option<f64>,
 }
@@ -57,6 +72,12 @@ impl Raw {
                 continue;
             }
             let key = line.split(['{', ' ', '\t']).next()?;
+            if key == "vllm:cache_config_info" {
+                let lower = line.to_ascii_lowercase();
+                r.disabled |= lower.contains("enable_prefix_caching=\"false\"")
+                    || lower.contains("enable_prefix_caching=false");
+                continue;
+            }
             let slot = match key {
                 "vllm:num_requests_running" | "sglang:num_running_reqs" => &mut r.running,
                 "vllm:num_requests_waiting" | "sglang:num_queue_reqs" => &mut r.waiting,
@@ -84,8 +105,10 @@ impl Raw {
                 old + x
             });
         }
-        r.running?;
-        r.waiting?;
+        if !r.disabled {
+            r.running?;
+            r.waiting?;
+        }
         Some(r)
     }
     fn tpot(&self, prev: &Self) -> Option<f64> {
@@ -106,13 +129,20 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Option<Raw> {
     Raw::parse(std::str::from_utf8(&bytes).ok()?)
 }
 async fn poll(target: Weak<Target>, name: String, url: String, interval: u64) {
-    let Ok(client) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(900))
-        .build()
-    else {
-        tracing::warn!(name, "joint_cache_probe_init_failed");
-        return;
+    let client = loop {
+        if target.strong_count() == 0 {
+            return;
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(900))
+            .build()
+        else {
+            tracing::warn!(name, "joint_cache_probe_init_failed");
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            continue;
+        };
+        break client;
     };
     let mut timer = tokio::time::interval(Duration::from_secs(interval));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -125,6 +155,9 @@ async fn poll(target: Weak<Target>, name: String, url: String, interval: u64) {
         let raw = fetch(&client, &url).await;
         let now = Instant::now();
         let values = raw.as_ref().and_then(|r| {
+            if r.disabled && !t.disabled.swap(true, Ordering::AcqRel) {
+                tracing::warn!(name, "joint_cache_prefix_disabled_until_reload");
+            }
             let n = r.running?;
             let q = r.waiting?;
             if interval == 1 {
@@ -144,7 +177,7 @@ async fn poll(target: Weak<Target>, name: String, url: String, interval: u64) {
             history.clear()
         }
         *t.last.lock().unwrap_or_else(|e| e.into_inner()) = values;
-        previous = raw;
+        previous = if values.is_some() { raw } else { None };
     }
 }
 #[cfg(test)]
@@ -161,5 +194,18 @@ mod tests {
         assert!((b.tpot(&a).unwrap() - 0.05).abs() < 1e-9);
         assert!(a.tpot(&b).is_none());
         assert!(Raw::parse("vllm:num_requests_running 1").is_none());
+    }
+
+    #[test]
+    fn explicit_disable_is_conservative_across_engines() {
+        let info="vllm:cache_config_info{enable_prefix_caching=\"False\"} 1\nvllm:cache_config_info{enable_prefix_caching=\"True\"} 1";
+        assert!(Raw::parse(info).unwrap().disabled);
+        let probes = Probes::default();
+        let t = Arc::new(Target::default());
+        probes.0.lock().unwrap().insert("small".into(), t.clone());
+        assert!(!probes.cache_disabled());
+        t.disabled.store(true, Ordering::Release);
+        assert!(probes.cache_disabled());
+        assert!(!Probes::default().cache_disabled());
     }
 }

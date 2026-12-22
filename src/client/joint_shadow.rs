@@ -70,7 +70,7 @@ impl Policy {
                 .all(|n| clients.iter().any(|c| c.name == *n))
     }
     pub(super) fn valid(&self) -> bool {
-        !self.model.is_empty()
+        !self.model.trim().is_empty()
             && self.profiles.keys().all(|n| !n.trim().is_empty())
             && (2..=64).contains(&self.profiles.len())
             && [
@@ -152,15 +152,11 @@ fn prefix(body: &Value, headers: &HeaderMap, scale: f64) -> Option<Prefix> {
         digest.update((bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     }
-    for k in [
-        "model",
-        "tools",
-        "chat_template",
-        "chat_template_kwargs",
-        "cache_salt",
-        "prompt_cache_key",
-    ] {
-        digest.update(serde_json::to_vec(&body[k]).ok()?);
+    digest.update(super::template_key(body)?);
+    for k in ["cache_salt", "prompt_cache_key"] {
+        let encoded = serde_json::to_vec(&body[k]).ok()?;
+        digest.update((encoded.len() as u64).to_be_bytes());
+        digest.update(encoded);
     }
     let mut bytes = 0;
     let mut session = None;
@@ -193,7 +189,7 @@ fn prefix(body: &Value, headers: &HeaderMap, scale: f64) -> Option<Prefix> {
     }
     let tokens = ends.last()?.1;
     Some(Prefix {
-        session: session?,
+        session: session.unwrap_or(ends.last()?.0),
         ends,
         tokens,
     })
@@ -313,6 +309,7 @@ pub(super) fn begin(
         tracing::info!(id, actual, reason = "snapshot_unavailable", "joint_shadow");
     }
     Some(Attempt {
+        settled: false,
         runtime: rt.clone(),
         actual: actual.to_owned(),
         research_tokens: None,
@@ -510,5 +507,15 @@ estimated:
         assert_eq!(output, 503);
         let state = rt.states.lock().unwrap().remove("a").unwrap();
         assert!(state.pending.is_empty() && state.recent.is_empty());
+    }
+
+    #[test]
+    fn template_options_and_tool_only_history() {
+        let mut msg = serde_json::json!({"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a"}]},{"role":"tool","content":"result"}]});
+        let parse = |m: &Value| prefix(m, &HeaderMap::new(), 1.).unwrap();
+        let a = parse(&msg);
+        assert_eq!(a.tokens, 6);
+        msg["add_generation_prompt"] = true.into();
+        assert_eq!(overlap(&a, &parse(&msg)), 0.);
     }
 }

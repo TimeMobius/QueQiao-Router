@@ -90,6 +90,10 @@ Missing features, violated zero-queue conditions and extrapolation give None.
   Probes use a 900 ms timeout and a 4 MiB response limit. Missing or irregular
   samples suppress the forecast. TPOT uses deltas of request-level counters.
   Verify the actual cadence and window against your deployment before analysis.
+  If a vLLM engine reports prefix caching disabled, the entire matched pool
+  stops emitting reuse suggestions until configuration reload. This prevents
+  earlier cache entries from being reused after a restart. Load-only mode
+  and queue prediction remain available. A missing cache flag is unknown.
 
 ## Trusted replay input
 
@@ -152,3 +156,14 @@ absent or None without two supported risk estimates or when both exceed
 the ceiling. Otherwise maximize score 4 among backends below both the ceiling
 and the minimum risk plus slack. Shadow decisions alone cannot establish
 latency improvements or realized cache savings.
+
+
+## Failure handling
+
+An HTTP success carrying a non-null error or an error finish reason cancels
+the observation. The same rule applies to stream events even when followed
+by a usage chunk or a normal end marker. Unparseable stream events invalidate
+only the observer. In estimated mode a successful response without usage
+still uses the estimated size. Research replay requires matching prompt usage.
+A chat with no user message uses the full message digest for session grouping
+in estimated mode. Include these cases when evaluating coverage.
