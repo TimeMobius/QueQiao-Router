@@ -1,22 +1,69 @@
-# Calibrated shadow replay
+# Joint cache shadow strategy
 
-This is a compiled Rust observer for CacheWeave chat traffic. It never changes
-the selected backend, sends an inference or tokenizer request, acquires a lease,
-or updates the router's prefix index. Leave QUEQIAO_RESEARCH_SHADOW unset to
-disable it. Set it to inline YAML before starting the gateway. The example
-names below must match the model and the entire two-backend pool. This observer
-takes precedence over QUEQIAO_JOINT_SHADOW on the matched pool.
+Select `joint_cache` in the gateway YAML. Only `mode: shadow` is accepted.
+The strategy delegates the live order to CacheWeave and scores alternatives
+on actual chat attempts. Suggestions cannot reorder retries, acquire breaker
+leases or modify responses. Other strategies attach no joint observer. There
+are no environment switches. To disable, restore the previous strategy and
+remove the joint_cache section.
+
+Choose exactly one of `research` and `estimated`. Model and backend names
+must match the entire candidate pool. A mismatch keeps baseline routing.
 
 ```yaml
-model: replay-9b
-backends:
-  - name: small
-    preset: N_Q_TPOT
-    forecast_9b: true
-  - name: large
-    preset: N_Q_TPOT
-manifest: /private/replay.jsonl
+load_balancing:
+  strategy: joint_cache
+  joint_cache:
+    mode: shadow
+    research:
+      model: replay-9b
+      backends:
+        - name: small
+          preset: N_Q_TPOT
+          forecast_9b: true
+        - name: large
+          preset: N_Q_TPOT
+      # manifest: /private/replay.jsonl
 ```
+
+For live chat without a token manifest, the estimated variant uses message
+boundaries and counts text bytes in strings and content arrays. Image parts,
+tool calls with null content and template kwargs contribute to the digest.
+It makes no token estimate for non-text payloads. The following numbers are
+synthetic smoke-test values. Replace them with deployment calibrations.
+
+```yaml
+load_balancing:
+  strategy: joint_cache
+  joint_cache:
+    mode: shadow
+    estimated:
+      model: demo
+      ceiling: 0.05
+      slack: 0.01
+      min_gain: 1024
+      pending_probability: 0.5
+      return_probability: 0.2
+      bytes_per_token: 3.2
+      ttl_secs: 60
+      profiles:
+        a: &backend
+          weights: [1, 1, 0]
+          scales: [16, 8, 1]
+          max_waiting: 8
+          risk: [[0, 0], [300, 1]]
+          eviction: [[0, 0], [8192, 1]]
+        b: *backend
+```
+
+The estimated observer uses running count, waiting count and request TPOT
+in seconds. It converts the weighted load to risk with monotone knots.
+Within the risk ceiling and slack, a cache candidate must improve on the
+lowest-risk backend by more than min_gain tokens after eviction loss.
+Compare joint_shadow and joint_shadow_completed by id.
+
+## Calibrated research pair
+
 
 The order is significant. Index 0 models the constrained cache and index 1
 the larger cache. Use the same tokenizer and chat template on both sides.
@@ -37,10 +84,12 @@ Missing features, violated zero-queue conditions and extrapolation give None.
 * source_A, small_9b, full_9b, count_9b and tpot_9b reproduce transfer fits.
 * The optional 10-second queue forecast uses the frozen 9B logistic model.
   It requires six samples spaced 0.5–1.5 seconds apart and no current queue.
-  Normal slow gateway polling cannot satisfy this contract. No resampling,
-  added probes or change to gateway polling is performed. Request TPOT uses
-  the change in request-level sum and count between existing probes in seconds.
-  Sampling windows can therefore differ from training.
+  The strategy starts independent GET /metrics probes on the first matching
+  pool. Each backend gets one additional probe every eight seconds, or every
+  second with forecast_9b enabled. The original CacheWeave cadence is unchanged.
+  Probes use a 900 ms timeout and a 4 MiB response limit. Missing or irregular
+  samples suppress the forecast. TPOT uses deltas of request-level counters.
+  Verify the actual cadence and window against your deployment before analysis.
 
 ## Trusted replay input
 
@@ -56,10 +105,18 @@ Use one unique final upstream prompt per row. The lookup hashes the model,
 messages, tools, template options and other fields listed in fingerprint().
 Keep any additional formatting options fixed. Session identifiers are local,
 turns start at one. Authorization, API key, tenant, cache salt and prompt cache
-key isolate session and prefix digests. Never commit the input file. Startup
-loads it once in a background worker (64 MiB, 65536 rows, 262144 IDs per row).
-Wait for shadow_manifest_ready before measuring. Unmatched prompts produce
-shadow_no_token_record. A failed attempt, cancellation, absent usage or a
+key isolate session and prefix digests. Never commit the input file. Configuration
+loading validates the calibration and reads the manifest (64 MiB, 65536 rows,
+262144 IDs per row). A successful gateway configuration reload creates fresh
+state and rereads the file. Editing the manifest alone does not trigger a
+reload. Existing attempts retain the old state until completion. Invalid
+profiles and unreadable or ambiguous manifests fail configuration loading.
+
+Without a manifest, shadow_load_only records load. A missing manifest row
+increments joint_cache_dropped with reason no_token_record and emits no
+shadow_load. Busy history locks, capacity limits and unsupported prompts
+also increment the per-configuration counter and log the reason and total.
+A failed attempt, cancellation, absent usage or a
 prompt token count mismatch cannot commit cache history. Enable upstream
 stream usage reporting for the replay. A matching count alone cannot verify
 token identity. Restart between independent trials.

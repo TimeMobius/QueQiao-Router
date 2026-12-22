@@ -1,16 +1,13 @@
 //! Frozen research observers for a named pair, ordered [small, large].
 //! See research.md for provenance, input contract and abstention rules.
-use super::{
-    cache_weave, interpolate, probability, valid_curve, ClientConfig, HeaderMap, Key, NEXT,
-};
-use once_cell::sync::{Lazy, OnceCell};
+use super::{interpolate, probability, valid_curve, ClientConfig, HeaderMap, Key, Runtime, NEXT};
+
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::Mutex,
-    time::Instant,
+    sync::Arc,
 };
 
 #[derive(Deserialize)]
@@ -50,25 +47,56 @@ struct Forecast {
     threshold: f64,
 }
 #[derive(Deserialize)]
-struct Calibration {
+pub(super) struct Calibration {
     models: HashMap<String, Model>,
     forecast: Forecast,
     bins: [usize; 9],
     p: [[f64; 9]; 3],
 }
-static DATA: Lazy<Calibration> =
-    Lazy::new(|| serde_json::from_str(include_str!("research.json")).expect("bundled calibration"));
-fn prob(turn: usize, lag: usize) -> f64 {
+pub(super) fn calibration() -> Result<&'static Calibration, &'static str> {
+    static DATA: once_cell::sync::OnceCell<Calibration> = once_cell::sync::OnceCell::new();
+    DATA.get_or_try_init(|| {
+        let d: Calibration = serde_json::from_str(include_str!("research.json"))
+            .map_err(|_| "invalid calibration JSON")?;
+        let f = &d.forecast;
+        if d.bins[0] != 0
+            || !d.bins.windows(2).all(|w| w[0] < w[1])
+            || !d.p.iter().flatten().copied().all(probability)
+            || !probability(f.threshold)
+            || !f.scale.iter().all(|s| *s > 0.)
+            || d.models.is_empty()
+            || !d.models.values().all(|m| {
+                !m.terms.is_empty()
+                    && m.terms.iter().all(|(key, w, scale, min, max)| {
+                        matches!(
+                            key.as_str(),
+                            "running_requests"
+                                | "waiting_requests"
+                                | "recent_tpot_seconds"
+                                | "total_count"
+                        ) && *w >= 0.
+                            && *scale > 0.
+                            && *min >= 0.
+                            && min <= max
+                    })
+            })
+        {
+            return Err("invalid joint_cache calibration parameters");
+        }
+        Ok(d)
+    })
+}
+fn prob(data: &Calibration, turn: usize, lag: usize) -> f64 {
     let row = match turn {
         1 => 0,
         2..=4 => 1,
         _ => 2,
     };
-    DATA.p[row][DATA.bins.partition_point(|&v| v <= lag) - 1]
+    data.p[row][data.bins.partition_point(|&v| v <= lag) - 1]
 }
 
-type Sample = [f64; 4];
-fn forecast(h: &[Sample]) -> Option<f64> {
+pub(super) type Sample = [f64; 4];
+fn forecast(data: &Calibration, h: &[Sample]) -> Option<f64> {
     if h.len() != 6
         || h[5][2] != 0.
         || h.iter().any(|x| {
@@ -87,7 +115,7 @@ fn forecast(h: &[Sample]) -> Option<f64> {
         kv - h[0][3],
         h.iter().map(|s| s[2]).fold(0., f64::max),
     ];
-    let f = &DATA.forecast;
+    let f = &data.forecast;
     let z = f.intercept
         + x.iter()
             .enumerate()
@@ -95,43 +123,21 @@ fn forecast(h: &[Sample]) -> Option<f64> {
             .sum::<f64>();
     Some(1. / (1. + (-z.clamp(-40., 40.)).exp()))
 }
-static START: Lazy<Instant> = Lazy::new(Instant::now);
-static HIST: Lazy<Mutex<[VecDeque<Sample>; 2]>> = Lazy::new(Default::default);
-pub(crate) fn sample(name: &str, n: Option<f64>, q: Option<f64>, kv: Option<f64>) {
-    let Some(cfg) = CONFIG.as_ref() else { return };
-    let Some(i) = cfg
-        .backends
-        .iter()
-        .position(|b| b.name == name && b.forecast_9b)
-    else {
-        return;
-    };
-    let Ok(mut histories) = HIST.try_lock() else {
-        return;
-    };
-    let h = &mut histories[i];
-    let (Some(n), Some(q), Some(kv)) = (n, q, kv) else {
-        h.clear();
-        return;
-    };
-    if h.len() == 6 {
-        h.pop_front();
-    }
-    h.push_back([START.elapsed().as_secs_f64(), n, q, kv]);
-    if let Some(p) = forecast(h.make_contiguous()) {
+pub(super) fn sample(name: &str, h: &[Sample]) {
+    let Ok(data) = calibration() else { return };
+    if let Some(p) = forecast(data, h) {
         tracing::info!(
             name,
             p,
-            alarm = p >= DATA.forecast.threshold,
+            alarm = p >= data.forecast.threshold,
             "shadow_queue_10s"
-        );
+        )
     }
 }
-
 const BLOCK: usize = 1024;
 const LIMIT: usize = 2048;
 #[derive(Clone)]
-struct Prompt {
+pub(super) struct Prompt {
     session: Key,
     turn: usize,
     tokens: usize,
@@ -164,7 +170,7 @@ struct Event {
     done: bool,
 }
 #[derive(Default)]
-struct History {
+pub(super) struct History {
     events: VecDeque<Event>,
     volume: [usize; 2],
     // Retain completion order independently from dispatch order.
@@ -191,7 +197,7 @@ fn winner(scores: [f64; 2]) -> usize {
     usize::from(scores[1] >= scores[0])
 }
 impl History {
-    fn score(&self, p: &Prompt, waiting: [f64; 2]) -> Scores {
+    fn score(&self, data: &Calibration, p: &Prompt, waiting: [f64; 2]) -> Scores {
         let mut matches = [0; 2];
         let valid = &p.chain[..(p.tokens - 1) / BLOCK];
         let positions: HashMap<_, _> = valid.iter().enumerate().map(|(i, k)| (*k, i + 1)).collect();
@@ -230,7 +236,7 @@ impl History {
             let r = e.r;
             if seen.insert(e.session) {
                 if e.session == p.session {
-                    own[r] = 0.5 * prob(p.turn, 0)
+                    own[r] = 0.5 * prob(data, p.turn, 0)
                 } else if r == 0 && e.blocks > 0 {
                     last.push((lag, e, pressure + e.blocks))
                 }
@@ -258,7 +264,8 @@ impl History {
         for (lag, e, z) in last {
             let z = z as f64;
             if z < 48. && z + d > 44. && d > 0. {
-                loss += prob(e.turn, lag) * e.blocks as f64 * ((z + d).min(48.) - z.max(44.)) / 4.;
+                loss += prob(data, e.turn, lag) * e.blocks as f64 * ((z + d).min(48.) - z.max(44.))
+                    / 4.;
             }
         }
         let load = [0, 1].map(|r| pending[r] as f64 + waiting[r]);
@@ -325,7 +332,7 @@ impl History {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Backend {
     name: String,
@@ -333,7 +340,7 @@ struct Backend {
     #[serde(default)]
     forecast_9b: bool,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Gate {
     risk: [Vec<[f64; 2]>; 2],
@@ -357,34 +364,51 @@ impl Gate {
         })
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+pub(super) struct Config {
     model: String,
     backends: [Backend; 2],
     manifest: Option<String>,
     gate: Option<Gate>,
 }
-static CONFIG: Lazy<Option<Config>> = Lazy::new(|| {
-    let raw = std::env::var("QUEQIAO_RESEARCH_SHADOW").ok()?;
-    let cfg = serde_yaml::from_str::<Config>(&raw).ok().filter(|c| {
-        !c.model.is_empty()
-            && c.backends[0].name != c.backends[1].name
-            && c.backends
+pub(super) type Input = HashMap<Key, Prompt>;
+impl Config {
+    pub(super) fn validate(&self) -> Result<Option<Input>, &'static str> {
+        let data = calibration()?;
+        if self.model.trim().is_empty()
+            || self.backends[0].name == self.backends[1].name
+            || !self
+                .backends
                 .iter()
-                .all(|b| !b.name.is_empty() && DATA.models.contains_key(&b.preset))
-            && c.gate.as_ref().is_none_or(|g| {
-                probability(g.ceiling)
-                    && probability(g.slack)
-                    && g.risk.iter().all(|v| valid_curve(v))
+                .all(|b| !b.name.trim().is_empty() && data.models.contains_key(&b.preset))
+            || self.gate.as_ref().is_some_and(|g| {
+                !probability(g.ceiling)
+                    || !probability(g.slack)
+                    || !g.risk.iter().all(|v| valid_curve(v))
             })
-    });
-    if cfg.is_none() {
-        tracing::warn!("invalid research shadow configuration")
+        {
+            return Err("invalid research backend, preset or gate");
+        }
+        self.manifest
+            .as_deref()
+            .map(|path| manifest(path).ok_or("invalid joint_cache manifest"))
+            .transpose()
     }
-    cfg
-});
-
+    pub(super) fn matches(&self, clients: &[ClientConfig], model: &str) -> bool {
+        self.model == model
+            && clients.len() == 2
+            && self
+                .backends
+                .iter()
+                .all(|b| clients.iter().any(|c| c.name == b.name))
+    }
+    pub(super) fn predict(&self, name: &str) -> bool {
+        self.backends
+            .iter()
+            .any(|b| b.name == name && b.forecast_9b)
+    }
+}
 #[derive(Deserialize)]
 struct Row {
     body: Value,
@@ -443,31 +467,8 @@ fn manifest(path: &str) -> Option<HashMap<Key, Prompt>> {
     }
     (!map.is_empty()).then_some(map)
 }
-static INPUT: OnceCell<HashMap<Key, Prompt>> = OnceCell::new();
-static STATE: Lazy<Mutex<History>> = Lazy::new(Default::default);
-pub(crate) fn init(handle: &tokio::runtime::Handle) {
-    if let Some(path) = CONFIG.as_ref().and_then(|c| c.manifest.clone()) {
-        handle.spawn_blocking(move || match manifest(&path) {
-            Some(map) => {
-                tracing::info!(rows = map.len(), "shadow_manifest_ready");
-                let _ = INPUT.set(map);
-            }
-            None => tracing::warn!("invalid research manifest; load observation only"),
-        });
-    }
-}
-pub(super) fn enabled(clients: &[ClientConfig], model: &str) -> bool {
-    CONFIG.as_ref().is_some_and(|cfg| {
-        cfg.model == model
-            && clients.len() == 2
-            && cfg
-                .backends
-                .iter()
-                .all(|b| clients.iter().any(|c| c.name == b.name))
-    })
-}
-fn lookup(body: &Value, headers: &HeaderMap) -> Option<Prompt> {
-    let mut p = INPUT.get()?.get(&fingerprint(body)?)?.clone();
+fn lookup(input: &Input, body: &Value, headers: &HeaderMap) -> Option<Prompt> {
+    let mut p = input.get(&fingerprint(body)?)?.clone();
     let mut h = Sha256::new();
     for name in ["authorization", "x-api-key", "x-tenant-id"] {
         let v = headers.get(name).map(|x| x.as_bytes()).unwrap_or_default();
@@ -487,34 +488,44 @@ fn lookup(body: &Value, headers: &HeaderMap) -> Option<Prompt> {
     Some(p)
 }
 
-pub(super) fn begin(actual: &str, body: &Value, headers: &HeaderMap) -> Option<super::Attempt> {
-    let cfg = CONFIG.as_ref()?;
+pub(super) fn begin(
+    rt: &Arc<Runtime>,
+    cfg: &Config,
+    actual: &str,
+    body: &Value,
+    headers: &HeaderMap,
+) -> Option<super::Attempt> {
+    let data = calibration().ok()?;
     let r = cfg.backends.iter().position(|b| b.name == actual)?;
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let snapshots = [0, 1].map(|j| cache_weave::shadow_metrics(&cfg.backends[j].name));
+    let snapshots = [0, 1].map(|j| rt.metrics.get(&cfg.backends[j].name));
     let load = [0, 1].map(|j| {
         let (n, q, p) = snapshots[j]?;
-        DATA.models[&cfg.backends[j].preset].score(n, q, p)
+        data.models.get(&cfg.backends[j].preset)?.score(n, q, p)
     });
-    tracing::info!(id, actual, ?load, ?snapshots, "shadow_load");
-    let Some(p) = lookup(body, headers) else {
-        tracing::info!(id, "shadow_no_token_record");
+    let Some(input) = &rt.input else {
+        tracing::info!(id, actual, ?load, ?snapshots, "shadow_load_only");
         return None;
     };
-    let Ok(mut state) = STATE.try_lock() else {
-        tracing::info!(id, "shadow_history_busy");
+    let Some(p) = lookup(input, body, headers) else {
+        rt.skipped("no_token_record");
+        return None;
+    };
+    let Ok(mut state) = rt.history.try_lock() else {
+        rt.skipped("research_busy");
         return None;
     };
     if state.events.len() == LIMIT && state.events.front().is_some_and(|e| !e.done) {
-        tracing::warn!(id, "shadow_history_busy");
+        rt.skipped("history_limit");
         return None;
     }
     // Gain and debit are independent of waiting. Preserve observed attempts
     // during metrics gaps but never publish scores using a fabricated queue.
     let waiting = snapshots.map(|s| s.map_or(0., |v| v.1));
-    let s = state.score(&p, waiting);
+    let s = state.score(data, &p, waiting);
     state.dispatch(id, r, &p, s.gain[r]);
     drop(state);
+    tracing::info!(id, actual, ?load, ?snapshots, "shadow_load");
     if snapshots.iter().all(Option::is_some) && waiting.iter().all(|v| v.is_finite() && *v >= 0.) {
         let joint = cfg.gate.as_ref().and_then(|g| g.joint(load, s.tokens));
         tracing::info!(id,actual,?joint,greedy=s.greedy,protected=if s.protect{1}else{s.greedy},matches=?s.matches,
@@ -524,20 +535,21 @@ pub(super) fn begin(actual: &str, body: &Value, headers: &HeaderMap) -> Option<s
         tracing::info!(id, "shadow_queue_unavailable")
     }
     Some(super::Attempt {
+        runtime: rt.clone(),
         actual: actual.into(),
         id,
         research_tokens: Some(p.tokens),
     })
 }
-pub(super) fn visible(id: u64) {
-    if let Ok(mut state) = STATE.lock() {
+pub(super) fn visible(rt: &Runtime, id: u64) {
+    if let Ok(mut state) = rt.history.lock() {
         if let Some(e) = state.events.iter_mut().rev().find(|e| e.id == id) {
             e.visible = true;
         }
     }
 }
-pub(super) fn finish(id: u64, success: bool) {
-    if let Ok(mut state) = STATE.lock() {
+pub(super) fn finish(rt: &Runtime, id: u64, success: bool) {
+    if let Ok(mut state) = rt.history.lock() {
         state.finish(id, success)
     }
 }
@@ -547,23 +559,31 @@ mod tests {
     use super::*;
     #[test]
     fn frozen_scores_and_domain() {
-        let m = &DATA.models["N_Q_TPOT"];
+        let m = &calibration().unwrap().models["N_Q_TPOT"];
         assert!((m.score(15., 3., Some(0.1)).unwrap() - 123.49285002424834).abs() < 1e-10);
         assert!(m.score(15., 10., Some(0.1)).is_none());
         assert!(m.score(15., 0., None).is_none());
-        assert!(DATA.models["B"].score(50., 1., Some(0.05)).is_none());
+        assert!(calibration().unwrap().models["B"]
+            .score(50., 1., Some(0.05))
+            .is_none());
         assert!(
-            (DATA.models["N_plus_Q"].score(16., 3., None).unwrap() - 140.8012317674387).abs()
+            (calibration().unwrap().models["N_plus_Q"]
+                .score(16., 3., None)
+                .unwrap()
+                - 140.8012317674387)
+                .abs()
                 < 1e-10
         );
         let mut h = std::array::from_fn::<_, 6, _>(|i| {
             [i as f64, (10 + i) as f64, 0., 0.05 + i as f64 / 1000.]
         });
-        assert!((forecast(&h).unwrap() - 5.727983185872364e-6).abs() < 1e-14);
+        assert!(
+            (forecast(calibration().unwrap(), &h).unwrap() - 5.727983185872364e-6).abs() < 1e-14
+        );
         h[5][2] = 1.;
-        assert!(forecast(&h).is_none());
+        assert!(forecast(calibration().unwrap(), &h).is_none());
         h[5] = [13., 15., 0., 0.055];
-        assert!(forecast(&h).is_none());
+        assert!(forecast(calibration().unwrap(), &h).is_none());
     }
     #[test]
     fn work_and_prefix_lifetimes() {
@@ -582,21 +602,21 @@ mod tests {
             ]
         );
         h.dispatch(1, 0, &p, 0.);
-        let s = h.score(&p, [0.; 2]);
+        let s = h.score(calibration().unwrap(), &p, [0.; 2]);
         assert_eq!(s.gain, [0.75, 0.]);
         assert_eq!(s.work, [1024, 0]);
         h.events[0].visible = true;
-        let s = h.score(&p, [0.; 2]);
+        let s = h.score(calibration().unwrap(), &p, [0.; 2]);
         assert_eq!(s.pending, [1, 0]);
         assert_eq!(s.work, [0, 0]);
         h.finish(1, true);
-        assert_eq!(h.score(&p, [0.; 2]).matches, [0, 0]);
+        assert_eq!(h.score(calibration().unwrap(), &p, [0.; 2]).matches, [0, 0]);
         p.tokens += 1;
-        assert_eq!(h.score(&p, [0.; 2]).matches, [1, 0]);
+        assert_eq!(h.score(calibration().unwrap(), &p, [0.; 2]).matches, [1, 0]);
         h.dispatch(2, 1, &p, 0.);
         h.finish(2, false);
         h.volume[0] = 48;
-        assert_eq!(h.score(&p, [0.; 2]).matches, [0, 0]);
+        assert_eq!(h.score(calibration().unwrap(), &p, [0.; 2]).matches, [0, 0]);
     }
     #[test]
     fn loss_and_gate() {
@@ -611,9 +631,12 @@ mod tests {
         p.session = [2; 32];
         p.tokens = 2 * BLOCK;
         p.chain = vec![[2; 32]; 2];
-        let s = h.score(&p, [0.; 2]);
+        let s = h.score(calibration().unwrap(), &p, [0.; 2]);
         assert!((s.loss - 22. * 0.7955094805822636).abs() < 1e-10);
-        assert_eq!(prob(5, 128), DATA.p[2][8]);
+        assert_eq!(
+            prob(calibration().unwrap(), 5, 128),
+            calibration().unwrap().p[2][8]
+        );
         let g = Gate {
             risk: [0, 1].map(|_| vec![[0., 0.], [100., 1.]]),
             ceiling: 0.5,
@@ -623,5 +646,32 @@ mod tests {
         assert_eq!(g.joint([Some(20.), Some(22.)], [0., 9.]), Some(1));
         assert_eq!(g.joint([None, Some(22.)], [0., 9.]), None);
         assert_eq!(g.joint([Some(60.), Some(70.)], [0., 9.]), None);
+    }
+
+    #[test]
+    fn manifest_miss_and_lock_contention_never_enter_history() {
+        let mut cfg:super::super::Settings=serde_yaml::from_str("mode: shadow\nresearch: {model: demo, backends: [{name: a, preset: A}, {name: b, preset: B}]}").unwrap();
+        let body = serde_json::json!({"messages":[{"role":"user","content":"test"}]});
+        let key = fingerprint(&body).unwrap();
+        Arc::get_mut(&mut cfg.0).unwrap().input = Some(HashMap::from([(
+            key,
+            Prompt {
+                session: [0; 32],
+                turn: 1,
+                tokens: 10,
+                chain: vec![],
+            },
+        )]));
+        let rt = &cfg.0;
+        let headers = HeaderMap::new();
+        let h = rt.history.lock().unwrap();
+        assert!(rt.begin("a", &Value::Null, &headers).is_none());
+        assert!(rt.begin("a", &body, &headers).is_none());
+        assert!(h.events.is_empty());
+        assert_eq!(rt.dropped.load(std::sync::atomic::Ordering::Relaxed), 2);
+        drop(h);
+        let a = rt.begin("a", &body, &headers).unwrap();
+        drop(a);
+        assert!(rt.history.lock().unwrap().events.is_empty());
     }
 }

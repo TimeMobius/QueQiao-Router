@@ -209,20 +209,7 @@ impl IndexShard {
 }
 
 /// v6.5：从上游 usage 中取出真实缓存命中 token（兼容 OpenAI/vLLM/Responses）。
-pub(super) fn cached_tokens_from_usage(usage: &serde_json::Value) -> Option<u64> {
-    let details = usage
-        .get("prompt_tokens_details")
-        .or_else(|| usage.get("input_tokens_details"));
-    if let Some(details) = details {
-        if let Some(n) = details.get("cached_tokens").and_then(|v| v.as_u64()) {
-            return Some(n);
-        }
-    }
-    usage
-        .get("cache_read_input_tokens")
-        .and_then(|v| v.as_u64())
-        .or_else(|| usage.get("cached_tokens").and_then(|v| v.as_u64()))
-}
+use super::feedback::cached_tokens_from_usage;
 
 /// handler 侧轻量开关：只有 CacheWeave 真实参与过选路时才做校准。
 pub fn is_active() -> bool {
@@ -262,8 +249,6 @@ pub fn observe_usage(
 
 #[derive(Debug, Default, Clone, Copy)]
 struct EngineSnapshot {
-    shadow_counts: bool,
-    shadow_tpot: Option<f64>,
     available: bool,
     proxy: bool,
     prefix_enabled: Option<bool>,
@@ -297,15 +282,6 @@ struct EngineSnapshot {
     queue_ms: f64,
     rtt_ms: f64,
     updated: Option<Instant>,
-}
-
-// The observer never sees the mutable baseline index or updates the prober.
-pub(super) fn shadow_metrics(name: &str) -> Option<(f64, f64, Option<f64>)> {
-    let e = ENGINE.get(name)?;
-    if !e.fresh() || !e.shadow_counts || e.prefix_enabled == Some(false) {
-        return None;
-    }
-    Some((e.running, e.waiting, e.shadow_tpot))
 }
 
 impl EngineSnapshot {
@@ -1102,7 +1078,6 @@ fn ensure_prober() {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            super::joint_shadow::research::init(&handle);
             handle.spawn(prober_loop());
         }
     }
@@ -1159,12 +1134,6 @@ async fn prober_loop() {
                             let prev_snap = ENGINE.get(&target.name).map(|s| *s);
                             let snapshot =
                                 build_snapshot(&raw, previous.get(&target.name), prev_snap, rtt_ms);
-                            super::joint_shadow::research::sample(
-                                &target.name,
-                                raw.running,
-                                raw.waiting,
-                                raw.kv_usage,
-                            );
                             if snapshot.available || snapshot.proxy {
                                 ENGINE.insert(target.name.clone(), snapshot);
                                 previous.insert(target.name.clone(), (raw, Instant::now()));
@@ -1210,8 +1179,6 @@ fn metrics_url(base_url: &str) -> String {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct RawMetrics {
-    request_tpot_sum: Option<f64>,
-    request_tpot_count: Option<f64>,
     proxy: bool,
     engine: bool,
     running: Option<f64>,
@@ -1271,13 +1238,6 @@ impl RawMetrics {
                 {
                     raw.prefix_enabled = Some(true);
                 }
-            }
-            // Track request TPOT separately without changing CacheWeave's ITL inputs.
-            if name == "vllm:request_time_per_output_token_seconds_sum" {
-                *raw.request_tpot_sum.get_or_insert(0.) += value;
-            }
-            if name == "vllm:request_time_per_output_token_seconds_count" {
-                *raw.request_tpot_count.get_or_insert(0.) += value;
             }
             match name {
                 "vllm:num_requests_running" | "sglang:num_running_reqs" => {
@@ -1376,7 +1336,6 @@ fn build_snapshot(
     rtt_ms: f64,
 ) -> EngineSnapshot {
     let mut snap = EngineSnapshot {
-        shadow_counts: raw.running.is_some() && raw.waiting.is_some(),
         available: raw.engine,
         proxy: raw.proxy,
         prefix_enabled: raw.prefix_enabled,
@@ -1415,18 +1374,6 @@ fn build_snapshot(
     if let Some((prev, at)) = previous {
         let dt = at.elapsed().as_secs_f64();
         if dt > 0.2 {
-            if dt <= ENGINE_STALE.as_secs_f64() {
-                if let (Some(s), Some(ps), Some(n), Some(pn)) = (
-                    raw.request_tpot_sum,
-                    prev.request_tpot_sum,
-                    raw.request_tpot_count,
-                    prev.request_tpot_count,
-                ) {
-                    if n > pn && s > ps {
-                        snap.shadow_tpot = Some((s - ps) / (n - pn));
-                    }
-                }
-            }
             if let (Some(cur), Some(prev)) = (raw.prompt_tokens, prev.prompt_tokens) {
                 snap.prefill_tps = ((cur - prev).max(0.0) / dt).max(0.0);
             }
@@ -2199,35 +2146,6 @@ vllm:cache_config_info{enable_prefix_caching="True",block_size="16"} 1.0
         assert_eq!(snap.prefill_samples, 100.0);
         assert_eq!(snap.prefix_enabled, Some(true));
         assert!((snap.rtt_ms - 1.5).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn shadow_request_tpot_does_not_mix_in_itl() {
-        let prev = RawMetrics::parse("vllm:request_time_per_output_token_seconds_sum 2\nvllm:request_time_per_output_token_seconds_count 10").unwrap();
-        let raw = RawMetrics::parse(concat!(
-            "vllm:num_requests_running 3\nvllm:num_requests_waiting 0\n",
-            "vllm:request_time_per_output_token_seconds_sum 2.1\n",
-            "vllm:request_time_per_output_token_seconds_count 12\n",
-            "vllm:inter_token_latency_seconds_sum 500\n",
-            "vllm:inter_token_latency_seconds_count 90000"
-        ))
-        .unwrap();
-        let snap = build_snapshot(
-            &raw,
-            Some(&(prev, Instant::now() - Duration::from_secs(1))),
-            None,
-            1.,
-        );
-        assert!(snap.shadow_counts);
-        assert!((snap.shadow_tpot.unwrap() - 0.05).abs() < 1e-8);
-        let reset = build_snapshot(
-            &prev,
-            Some(&(raw, Instant::now() - Duration::from_secs(1))),
-            None,
-            1.,
-        );
-        assert!(!reset.shadow_counts);
-        assert_eq!(reset.shadow_tpot, None);
     }
 
     #[test]
