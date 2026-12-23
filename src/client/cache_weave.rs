@@ -209,20 +209,7 @@ impl IndexShard {
 }
 
 /// v6.5：从上游 usage 中取出真实缓存命中 token（兼容 OpenAI/vLLM/Responses）。
-fn cached_tokens_from_usage(usage: &serde_json::Value) -> Option<u64> {
-    let details = usage
-        .get("prompt_tokens_details")
-        .or_else(|| usage.get("input_tokens_details"));
-    if let Some(details) = details {
-        if let Some(n) = details.get("cached_tokens").and_then(|v| v.as_u64()) {
-            return Some(n);
-        }
-    }
-    usage
-        .get("cache_read_input_tokens")
-        .and_then(|v| v.as_u64())
-        .or_else(|| usage.get("cached_tokens").and_then(|v| v.as_u64()))
-}
+use super::feedback::cached_tokens_from_usage;
 
 /// handler 侧轻量开关：只有 CacheWeave 真实参与过选路时才做校准。
 pub fn is_active() -> bool {

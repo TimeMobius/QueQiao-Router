@@ -32,6 +32,7 @@ QueQiao-Router 的名字源自“鹊桥相会”的传说：如同喜鹊搭桥�
   - **Random**: 纯加权随机路由，无状态调度。
   - **LeastConnections**: 加权最少连接路由，实时读取活跃请求数（Prometheus gauge），将新请求调度至当前负载最低的后端。
   - **CacheWeave**: 有状态复合路由。与其他策略同作用域：只接收候选、`routing_keys`、模型名与 `ACTIVE_REQUESTS`，不埋 handler/main/请求模型。v6.4 按「prefill 成本 + queue 成本 + decode/TPS 成本 + 实例繁忙度」排序；cache 命中通过减少 uncached tokens 折入 prefill，不再单独加权。长 prompt 偏 prefill、短请求偏 queue；引擎指标缺失时降权并回退到网关 active/审计。自动探测 vLLM/SGLang `/metrics`，兼容二级网关、外部 API 与不开前缀缓存的后端。**无额外配置**，只需 `strategy: cache_weave`。详见 [`docs/CACHE_WEAVE.md`](docs/CACHE_WEAVE.md)。
+  - **JointCache（仅影子评估）**：设置 `load_balancing.strategy: joint_cache`，并在 `load_balancing.joint_cache` 下配置 `mode: shadow`，从 `estimated` 和 `research` 中选择一种。网关记录负载风险与前缀复用收益的联合评分建议，实际排序仍由 CacheWeave 决定。建议不会改变重试顺序或响应。默认关闭，详见[配置示例与限制](src/client/research.md)。
 - **自动故障转移 (Failover)**: 当前端客户端返回 5xx 错误或网络错误时，自动并发尝试后续客户端（多后端场景）；若所有后端均失败且配置了 `fallback`，则切换至指定的后备模型。
 - **灵活的客户端配置**: 支持提示词前缀 (`special_prefix`)、停止序列 (`stop`)、最大令牌数 (`max_tokens`) 和请求体字段注入 (`extra_body`)。
 
@@ -76,7 +77,7 @@ QueQiao-Router 的名字源自“鹊桥相会”的传说：如同喜鹊搭桥�
 ```yaml
 # === 全局负载均衡策略 ===
 load_balancing:
-  strategy: deterministic   # deterministic | random | least_connections | cache_weave
+  strategy: deterministic   # deterministic | random | least_connections | cache_weave | joint_cache
 
 # === 全局思考格式（可选，每客户端可覆盖）===
 # thinking_format: "reasoning"  # passthrough | think_tag | reasoning | reasoning_content
@@ -199,7 +200,7 @@ docker run -d \
 ```yaml
 # 负载均衡策略（默认：deterministic）
 load_balancing:
-  strategy: deterministic   # deterministic | random | least_connections | cache_weave
+  strategy: deterministic   # deterministic | random | least_connections | cache_weave | joint_cache
 
 # 全局思考格式归一化（可选，每客户端可覆盖）
 # thinking_format: "reasoning"   # passthrough | think_tag | reasoning | reasoning_content

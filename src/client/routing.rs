@@ -17,6 +17,17 @@ fn anchor_weight(length_bytes: usize, turns_after: usize) -> f64 {
     length_bytes as f64 * TURN_DECAY.powi(turns_after as i32)
 }
 
+pub(crate) fn observer(
+    cfg: &crate::config::types::LoadBalancingConfig,
+    clients: &[ClientConfig],
+    model: &str,
+) -> Option<super::feedback::Observer> {
+    match cfg.strategy {
+        LoadBalancingStrategy::JointCache => cfg.joint_cache.as_ref()?.observer(clients, model),
+        _ => None,
+    }
+}
+
 /// 选择客户端的策略函数（兼容没有 model 的旧调用）。
 pub fn select_clients(
     clients: Vec<ClientConfig>,
@@ -40,36 +51,36 @@ pub fn select_clients_with_model(
         return clients;
     }
 
-    if strategy.is_cache_weave() {
-        let order = cache_weave::order(&clients, active_counts, model, routing_keys.as_deref());
-        let mut slots: Vec<Option<ClientConfig>> = clients.into_iter().map(Some).collect();
-        let mut ordered = Vec::with_capacity(slots.len());
-        for idx in order {
-            if let Some(client) = slots.get_mut(idx).and_then(Option::take) {
-                ordered.push(client);
-            }
+    let order = match strategy {
+        LoadBalancingStrategy::CacheWeave => {
+            cache_weave::order(&clients, active_counts, model, routing_keys.as_deref())
         }
-        ordered.extend(slots.into_iter().flatten());
-        return ordered;
-    }
+        LoadBalancingStrategy::JointCache => {
+            super::joint_cache::order(&clients, active_counts, model, routing_keys.as_deref())
+        }
 
-    match strategy {
-        LoadBalancingStrategy::Random => select_clients_by_random_weight(clients),
+        LoadBalancingStrategy::Random => return select_clients_by_random_weight(clients),
         LoadBalancingStrategy::Deterministic => {
             if let Some(keys) = routing_keys {
                 if !keys.is_empty() {
                     return select_clients_by_voting(clients, keys);
                 }
             }
-            select_clients_by_random_weight(clients)
+            return select_clients_by_random_weight(clients);
         }
         LoadBalancingStrategy::LeastConnections => {
-            select_clients_by_least_connections(clients, active_counts)
+            return select_clients_by_least_connections(clients, active_counts)
         }
-        LoadBalancingStrategy::CacheWeave => {
-            select_clients_by_least_connections(clients, active_counts)
+    };
+    let mut slots: Vec<Option<ClientConfig>> = clients.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(slots.len());
+    for idx in order {
+        if let Some(client) = slots.get_mut(idx).and_then(Option::take) {
+            ordered.push(client);
         }
     }
+    ordered.extend(slots.into_iter().flatten());
+    ordered
 }
 
 /// 传统的加权随机算法 (Weighted Random Sampling)
