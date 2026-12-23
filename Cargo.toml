@@ -41,6 +41,9 @@ http-body = "1"
 http-body-util = "0.1"
 pin-project-lite = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # 用于在单元测试中直接驱动 Router（tower::ServiceExt::oneshot）
 tower = { version = "0.5", features = ["util"] }
