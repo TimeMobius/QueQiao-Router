@@ -168,17 +168,44 @@ struct Event {
     session: Key,
     turn: usize,
     blocks: usize,
-    last: Option<Key>,
+    chain: Vec<Key>,
     debit: usize,
     visible: bool,
     done: bool,
 }
+struct Completion {
+    backend: usize,
+    session: Key,
+    chain: Vec<Key>,
+    stamp: usize,
+}
+
+// Each digest commits to every earlier block. Once two chains differ,
+// all later digests differ too. Search only for improvements over best.
+fn longest_prefix(valid: &[Key], cached: &[Key], best: usize) -> usize {
+    let mut lo = best;
+    let mut hi = valid.len().min(cached.len());
+    if lo >= hi || valid[lo] != cached[lo] {
+        return best;
+    }
+    lo += 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if valid[mid] == cached[mid] {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 #[derive(Default)]
 pub(super) struct History {
     events: VecDeque<Event>,
     volume: [usize; 2],
     // Retain completion order independently from dispatch order.
-    completed: VecDeque<(usize, Key, Key, usize)>,
+    completed: VecDeque<Completion>,
     index: usize,
 }
 #[derive(Debug)]
@@ -204,22 +231,20 @@ impl History {
     fn score(&self, data: &Calibration, p: &Prompt, waiting: [f64; 2]) -> Scores {
         let mut matches = [0; 2];
         let valid = &p.chain[..(p.tokens - 1) / BLOCK];
-        let positions: HashMap<_, _> = valid.iter().enumerate().map(|(i, k)| (*k, i + 1)).collect();
         let mut max_age = 0;
         let mut active = HashSet::new();
-        for &(r, sid, k, stamp) in self.completed.iter().rev() {
-            let age = self.volume[r] - stamp;
+        for entry in self.completed.iter().rev() {
+            let r = entry.backend;
+            let age = self.volume[r] - entry.stamp;
             if r == 0 {
                 if age >= 48 {
                     continue;
                 }
-                if sid != p.session && active.insert(sid) {
+                if entry.session != p.session && active.insert(entry.session) {
                     max_age = max_age.max(age)
                 }
             }
-            if let Some(&pos) = positions.get(&k) {
-                matches[r] = matches[r].max(pos)
-            }
+            matches[r] = longest_prefix(valid, &entry.chain, matches[r]);
         }
         let greedy = if matches[0] == matches[1] {
             self.index % 2
@@ -252,7 +277,7 @@ impl History {
                 pending[r] += 1;
                 if e.blocks > 0
                     && e.blocks <= p.chain.len()
-                    && e.last == Some(p.chain[e.blocks - 1])
+                    && e.chain[e.blocks - 1] == p.chain[e.blocks - 1]
                 {
                     possible[r] = possible[r].max(e.blocks);
                 }
@@ -306,7 +331,7 @@ impl History {
             session: p.session,
             turn: p.turn,
             blocks: p.chain.len(),
-            last: p.chain.last().copied(),
+            chain: p.chain.clone(),
             debit: p
                 .tokens
                 .saturating_sub((BLOCK as f64 * gain) as usize)
@@ -325,12 +350,16 @@ impl History {
         }
         let e = &mut self.events[i];
         e.done = true;
-        if let Some(k) = e.last {
+        if !e.chain.is_empty() {
             if self.completed.len() == LIMIT {
                 self.completed.pop_front();
             }
-            self.completed
-                .push_back((e.r, e.session, k, self.volume[e.r]));
+            self.completed.push_back(Completion {
+                backend: e.r,
+                session: e.session,
+                chain: std::mem::take(&mut e.chain),
+                stamp: self.volume[e.r],
+            });
             self.volume[e.r] += e.blocks;
         }
     }
@@ -560,6 +589,91 @@ pub(super) fn finish(rt: &Runtime, id: u64, success: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn prompt(ids: &[u32]) -> Prompt {
+        Prompt {
+            session: [1; 32],
+            turn: 1,
+            tokens: ids.len(),
+            chain: chain(ids),
+        }
+    }
+
+    #[test]
+    fn prefix_search_agrees_with_linear_scan() {
+        let keys: Vec<Key> = (0..=255).map(|i| [i; 32]).collect();
+        for split in 0..=keys.len() {
+            let mut cached = keys.clone();
+            for key in &mut cached[split..] {
+                key[0] ^= 1;
+            }
+            for len in [0, 1, 2, 3, 7, 16, 127, 255, 256] {
+                let valid = &keys[..len];
+                let expected = valid
+                    .iter()
+                    .zip(&cached)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                for best in [0, len / 2, len] {
+                    assert_eq!(longest_prefix(valid, &cached, best), expected.max(best));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_prefix_reserves_the_final_token() {
+        let data = calibration().unwrap();
+        for blocks in [1, 2, 3, 8] {
+            for n in (blocks * BLOCK - 1)..=(blocks * BLOCK + 1) {
+                let p = prompt(&vec![7; n]);
+                let mut h = History::default();
+                h.dispatch(1, 0, &p, 0.);
+                h.finish(1, true);
+                let score = h.score(data, &p, [0.; 2]);
+                let expected = (n - 1) / BLOCK;
+                assert_eq!(score.matches, [expected, 0], "tokens={n}");
+                assert_eq!(score.gain, [expected as f64, 0.]);
+                assert_eq!(h.volume, [n / BLOCK, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn longest_shared_prefix_is_per_backend_and_not_additive() {
+        let data = calibration().unwrap();
+        let mut ids = vec![3; 3 * BLOCK + 1];
+        let mut h = History::default();
+        h.dispatch(1, 0, &prompt(&ids), 0.);
+        h.dispatch(2, 1, &prompt(&ids[..BLOCK]), 0.);
+        h.finish(2, true);
+        h.finish(1, true);
+        h.dispatch(3, 0, &prompt(&ids[..BLOCK]), 0.);
+        h.finish(3, true);
+        let score = |ids: &[u32]| h.score(data, &prompt(ids), [0.; 2]).matches;
+        assert_eq!(score(&ids[..2 * BLOCK + 1]), [2, 1]);
+        ids[2 * BLOCK] = 4;
+        assert_eq!(score(&ids), [2, 1]);
+        ids[0] = 4;
+        assert_eq!(score(&ids), [0, 0]);
+    }
+
+    #[test]
+    fn failed_or_expired_prefixes_cannot_supply_partial_hits() {
+        let data = calibration().unwrap();
+        let p = prompt(&vec![5; 2 * BLOCK]);
+        let mut h = History::default();
+        h.dispatch(1, 1, &p, 0.);
+        h.finish(1, false);
+        h.dispatch(2, 0, &p, 0.);
+        h.finish(2, true);
+        h.finish(2, true);
+        assert_eq!(h.volume, [2, 0]);
+        h.volume[0] = 47;
+        assert_eq!(h.score(data, &p, [0.; 2]).matches, [1, 0]);
+        h.volume[0] = 48;
+        assert_eq!(h.score(data, &p, [0.; 2]).matches, [0, 0]);
+    }
+
     #[test]
     fn frozen_scores_and_domain() {
         let m = &calibration().unwrap().models["N_Q_TPOT"];

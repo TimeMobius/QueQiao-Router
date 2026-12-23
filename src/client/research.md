@@ -137,7 +137,12 @@ remains until completion.
 
 The return table comes from adapt9 (18616 sessions and 90859 events). It uses
 turn groups 1, 2–4 and 5+ and the last lag bin no greater than the arrival gap.
-Completed hits require a whole chained block before the final input token.
+For each backend, completed hits use the longest shared chain of whole
+1024-token blocks before the final input token. Repeating a 2048-token
+prompt can therefore reuse one block, and repeating 2049 can reuse two.
+A shorter prompt or a changed suffix can still match earlier blocks.
+Each completion retains its block digests as one history entry with one
+age stamp. Overlapping histories are never added together.
 Pending overlap receives weight 0.75. Session affinity uses half the immediate
 return prior. Expected displacement integrates the incremental exposure over
 44–48 blocks. Scores and suggestions are ordered as follows.
