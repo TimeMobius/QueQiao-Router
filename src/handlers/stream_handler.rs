@@ -367,6 +367,7 @@ impl StreamAccumulator {
 }
 
 async fn stream_logger_task(
+    mut feedback: crate::client::feedback::Token,
     mut rx: mpsc::UnboundedReceiver<String>,
     app_state: Arc<AppState>,
     headers: HeaderMap,
@@ -394,6 +395,7 @@ async fn stream_logger_task(
         // The upstream SSE stream terminated with an error; record the request
         // as unsuccessful but do not treat the sentinel as stream content.
         if chunk_str == STREAM_UPSTREAM_ERROR_SENTINEL {
+            feedback.cancel();
             stream_failed = true;
             continue;
         }
@@ -402,11 +404,13 @@ async fn stream_logger_task(
         let chunk: Value = match serde_json::from_str(&chunk_str) {
             Ok(v) => v,
             Err(e) => {
+                feedback.cancel();
                 error!("Failed to deserialize chunk in logger task: {}", e);
                 continue;
             }
         };
 
+        feedback.chunk(&chunk);
         if first_chunk.is_none() {
             first_chunk = Some(chunk.clone());
             // Record TTFT on first chunk with any delta (not just non-empty content)
@@ -500,6 +504,11 @@ async fn stream_logger_task(
     }
 
     let upstream_error = outcome.get() == STREAM_OUTCOME_UPSTREAM_ERROR;
+    if outcome.get() == STREAM_OUTCOME_COMPLETED && !stream_failed {
+        feedback.complete(captured_usage.as_ref());
+    } else {
+        feedback.cancel();
+    }
     // v6.5：流式请求在最终 usage 到达后回写一次缓存校准；失败流不污染索引。
     if !upstream_error {
         if cache_weave::is_active() {
@@ -903,9 +912,11 @@ pub async fn process_streaming_response(
     let stream_start_time = Instant::now();
     let outcome = StreamOutcome::new();
     let outcome_for_logger = outcome.clone();
+    let feedback = crate::client::feedback::take();
 
     tokio::spawn(async move {
         stream_logger_task(
+            feedback,
             rx,
             app_state_clone,
             headers_clone,
