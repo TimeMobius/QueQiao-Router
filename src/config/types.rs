@@ -21,6 +21,8 @@ pub enum LoadBalancingStrategy {
     /// 无额外配置项；是否使用完全由 `load_balancing.strategy: cache_weave`
     /// 决定。前缀索引与引擎探测状态由 `client::cache_weave` 模块自行维护。
     CacheWeave,
+    /// Allow a registered policy to promote an eligible backend.
+    Plugin,
 }
 
 impl LoadBalancingStrategy {
@@ -28,7 +30,9 @@ impl LoadBalancingStrategy {
     pub fn needs_active_counts(&self) -> bool {
         matches!(
             self,
-            LoadBalancingStrategy::LeastConnections | LoadBalancingStrategy::CacheWeave
+            LoadBalancingStrategy::LeastConnections
+                | LoadBalancingStrategy::CacheWeave
+                | LoadBalancingStrategy::Plugin
         )
     }
 
@@ -39,9 +43,29 @@ impl LoadBalancingStrategy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "BalancingInput")]
 pub struct LoadBalancingConfig {
-    #[serde(default)]
     pub strategy: LoadBalancingStrategy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<crate::client::plugin::Settings>,
+}
+#[derive(Deserialize)]
+struct BalancingInput {
+    #[serde(default)]
+    strategy: LoadBalancingStrategy,
+    plugin: Option<crate::client::plugin::Settings>,
+}
+impl TryFrom<BalancingInput> for LoadBalancingConfig {
+    type Error = String;
+    fn try_from(input: BalancingInput) -> Result<Self, String> {
+        if matches!(input.strategy, LoadBalancingStrategy::Plugin) && input.plugin.is_none() {
+            return Err("plugin requires load_balancing.plugin".into());
+        }
+        Ok(Self {
+            strategy: input.strategy,
+            plugin: input.plugin,
+        })
+    }
 }
 
 /// 单个后端的 API Key 取值优先级。
@@ -394,6 +418,7 @@ impl Default for LoadBalancingConfig {
     fn default() -> Self {
         Self {
             strategy: LoadBalancingStrategy::Deterministic,
+            plugin: None,
         }
     }
 }
