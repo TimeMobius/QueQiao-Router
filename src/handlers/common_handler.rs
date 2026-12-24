@@ -149,39 +149,37 @@ pub async fn handle_request_logic(
     let initial_model = payload.get_model().to_string();
     let routing_keys = payload.get_routing_keys();
     let endpoint = payload.get_endpoint();
-    let payload_clone = payload.clone();
+    let request_context = std::sync::Arc::new((payload.clone(), headers.clone()));
+    let dispatch_context = request_context.clone();
     let app_state_clone = app_state.clone();
-    let headers_clone = headers.clone();
     let addr_clone = addr;
 
-    let mut response = app_state
-        .dispatcher_service
-        .execute(
-            &initial_model,
-            routing_keys,
-            endpoint,
-            move |client_config, model_name| {
-                let app_state_inner = app_state_clone.clone();
-                let headers_inner = headers_clone.clone();
-                let addr_inner = addr_clone;
+    let dispatch = app_state.dispatcher_service.execute(
+        &initial_model,
+        routing_keys,
+        endpoint,
+        move |client_config, model_name| {
+            let app_state_inner = app_state_clone.clone();
+            let headers_inner = dispatch_context.1.clone();
+            let addr_inner = addr_clone;
 
-                let mut current_payload = payload_clone.clone();
-                current_payload.set_model(model_name.to_string());
-                let client_config = client_config.clone();
+            let mut current_payload = dispatch_context.0.clone();
+            current_payload.set_model(model_name.to_string());
+            let client_config = client_config.clone();
 
-                async move {
-                    dispatch_request(
-                        &app_state_inner,
-                        &headers_inner,
-                        addr_inner,
-                        &current_payload,
-                        &client_config,
-                    )
-                    .await
-                }
-            },
-        )
-        .await;
+            async move {
+                dispatch_request(
+                    &app_state_inner,
+                    &headers_inner,
+                    addr_inner,
+                    &current_payload,
+                    &client_config,
+                )
+                .await
+            }
+        },
+    );
+    let mut response = crate::client::plugin::scope(request_context, dispatch).await;
 
     let _model = initial_model.as_str();
     let status = response.status().as_u16();
@@ -385,6 +383,9 @@ async fn dispatch_request(
     let api_key = get_api_key(client_config, headers);
 
     let request_body = build_request_body_generic(payload, client_config, payload.is_streaming());
+    if is_chat {
+        crate::client::feedback::begin(&client_config.name, &request_body, headers);
+    }
     let is_streaming = payload.is_streaming();
 
     let active_labels = ActiveRequestLabels {
@@ -578,6 +579,7 @@ async fn process_non_streaming_response(
             .await;
         });
 
+        crate::client::feedback::take().response(&response_body);
         if let Some(usage) = response_body.get("usage") {
             // v6.5：把上游真实 cached_tokens 回写给 CacheWeave 的缓存索引。
             // 只在这一处调用；路由/策略内部状态仍完全封装在 cache_weave 模块。
