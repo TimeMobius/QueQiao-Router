@@ -215,7 +215,7 @@ impl DispatcherService {
         model_name: &str,
         routing_keys: &Option<Vec<(String, usize, usize)>>,
         endpoint: Option<&str>,
-    ) -> Result<Vec<ClientConfig>, AppError> {
+    ) -> Result<(Vec<ClientConfig>, Option<crate::client::feedback::Observer>), AppError> {
         let config_guard = self.config_manager.get_config_guard().await;
         let matching_clients = self
             .client_manager
@@ -243,18 +243,26 @@ impl DispatcherService {
         };
 
         // 应用负载均衡策略（确定路由 / 加权随机 / 最少连接 / CacheWeave）
-        let matching_clients = select_clients_with_model(
-            matching_clients,
-            routing_keys.clone(),
-            strategy,
-            active_counts.as_ref(),
-            model_name,
-        );
+        let matching_clients =
+            crate::client::plugin::with_policy(&config_guard.load_balancing, || {
+                select_clients_with_model(
+                    matching_clients,
+                    routing_keys.clone(),
+                    strategy,
+                    active_counts.as_ref(),
+                    model_name,
+                )
+            });
 
         if matching_clients.is_empty() {
             Err(AppError::ClientNotFound(model_name.to_string()))
         } else {
-            Ok(matching_clients)
+            let observer = crate::client::routing::observer(
+                &config_guard.load_balancing,
+                &matching_clients,
+                model_name,
+            );
+            Ok((matching_clients, observer))
         }
     }
 
@@ -282,7 +290,7 @@ impl DispatcherService {
         let mut fallback_chain = FallbackChain::new(&current_model);
 
         loop {
-            let clients = match self
+            let (clients, observer) = match self
                 .resolve_clients(&current_model, &routing_keys, endpoint)
                 .await
             {
@@ -290,15 +298,17 @@ impl DispatcherService {
                 Err(e) => return e.into_response(),
             };
 
-            let execution_result = self
-                .execute_client_chain_with_breaker(
+            let execution_result = crate::client::feedback::scope(
+                observer,
+                self.execute_client_chain_with_breaker(
                     &clients,
                     &current_model,
                     cb.clone(),
                     &mut all_tried_clients,
                     start_tag,
-                )
-                .await;
+                ),
+            )
+            .await;
             // ... (后面保持不变)
             match execution_result {
                 // 成功获得响应（包括 4xx 客户端错误，这些被视为业务成功处理）
@@ -475,7 +485,7 @@ impl DispatcherService {
 
             let result = {
                 let mut cb = request_callback.lock().await;
-                cb(client, model_name).await
+                crate::client::feedback::attempt(cb(client, model_name)).await
             };
 
             match result {
