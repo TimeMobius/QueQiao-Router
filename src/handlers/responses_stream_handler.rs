@@ -3,12 +3,13 @@ use crate::config::types::ClientConfig;
 use crate::db::records::log_non_streaming_request;
 use crate::handlers::log_utils::{log_stream_interruption, truncate_json};
 use crate::handlers::stream_handler::{
-    extract_error_msg, outcome_to_status, OutcomeSignal, StreamOutcome,
+    extract_error_msg, outcome_to_status, OutcomeSignal, StreamOutcome, TimedChunk,
     STREAM_OUTCOME_UPSTREAM_ERROR,
 };
 use crate::metrics::middleware::get_metrics_sender;
 use crate::metrics::prometheus::{TTFT, TTFT_10M_MAX, TTFT_1H_MAX, TTFT_1M_MAX};
 use crate::metrics::sliding_window;
+use crate::metrics::tps::DecodeWindow;
 use crate::metrics::worker::MetricEvent;
 use crate::models::requests::RequestPayload;
 use crate::models::AccessLogMeta;
@@ -40,8 +41,14 @@ fn is_ttft_lifecycle_event(kind: &str) -> bool {
     )
 }
 
+/// Responses 流里只有 `.delta` 事件携带模型输出 token（文本、推理、工具参数等），
+/// `.added` / `.done` / `.completed` 等生命周期事件不参与 decode 计时。
+fn is_token_delta_event(kind: &str) -> bool {
+    kind.ends_with(".delta")
+}
+
 async fn responses_stream_logger_task(
-    mut rx: mpsc::UnboundedReceiver<String>,
+    mut rx: mpsc::UnboundedReceiver<TimedChunk>,
     app_state: Arc<AppState>,
     headers: HeaderMap,
     payload: RequestPayload,
@@ -57,8 +64,13 @@ async fn responses_stream_logger_task(
     let mut final_response: Option<Value> = None;
     let mut _ttft_recorded = false;
     let mut ttft_secs: Option<f64> = None;
+    let mut decode_window = DecodeWindow::default();
 
-    while let Some(chunk_str) = rx.recv().await {
+    while let Some(TimedChunk {
+        data: chunk_str,
+        received_at,
+    }) = rx.recv().await
+    {
         // Try to parse the chunk
         let chunk: Value = match serde_json::from_str(&chunk_str) {
             Ok(v) => v,
@@ -71,24 +83,26 @@ async fn responses_stream_logger_task(
             }
         };
 
-        if !_ttft_recorded {
-            let kind = chunk.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            if !is_ttft_lifecycle_event(kind) {
-                _ttft_recorded = true;
-                let ttft = start_time.elapsed().as_secs_f64();
-                ttft_secs = Some(ttft);
-                TTFT.with_label_values(&[&model, &backend]).observe(ttft);
-                sliding_window::update_ttft_windows(ttft, &model, &backend);
-                TTFT_1M_MAX
-                    .with_label_values(&[&model, &backend])
-                    .set(sliding_window::get_ttft_1m_max(&model, &backend));
-                TTFT_10M_MAX
-                    .with_label_values(&[&model, &backend])
-                    .set(sliding_window::get_ttft_10m_max(&model, &backend));
-                TTFT_1H_MAX
-                    .with_label_values(&[&model, &backend])
-                    .set(sliding_window::get_ttft_1h_max(&model, &backend));
-            }
+        let kind = chunk.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if is_token_delta_event(kind) {
+            decode_window.observe(received_at);
+        }
+
+        if !_ttft_recorded && !is_ttft_lifecycle_event(kind) {
+            _ttft_recorded = true;
+            let ttft = start_time.elapsed().as_secs_f64();
+            ttft_secs = Some(ttft);
+            TTFT.with_label_values(&[&model, &backend]).observe(ttft);
+            sliding_window::update_ttft_windows(ttft, &model, &backend);
+            TTFT_1M_MAX
+                .with_label_values(&[&model, &backend])
+                .set(sliding_window::get_ttft_1m_max(&model, &backend));
+            TTFT_10M_MAX
+                .with_label_values(&[&model, &backend])
+                .set(sliding_window::get_ttft_10m_max(&model, &backend));
+            TTFT_1H_MAX
+                .with_label_values(&[&model, &backend])
+                .set(sliding_window::get_ttft_1h_max(&model, &backend));
         }
 
         // Watch for response.completed event to capture final response
@@ -151,6 +165,7 @@ async fn responses_stream_logger_task(
         .await;
 
         let total_elapsed = start_time.elapsed().as_secs_f64();
+        let tps_secs = decode_window.secs();
         if let Some(sender) = get_metrics_sender() {
             let event = MetricEvent {
                 endpoint,
@@ -161,7 +176,7 @@ async fn responses_stream_logger_task(
                 is_success: !upstream_error,
                 completion_tokens,
                 prompt_tokens,
-                elapsed: Some(total_elapsed),
+                tps_secs,
             };
             let _ = sender.try_send(event);
         }
@@ -211,7 +226,7 @@ pub async fn process_responses_streaming_response(
     let stream = response.bytes_stream();
 
     // Setup logger channel
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::unbounded_channel::<TimedChunk>();
     let app_state_clone = app_state.clone();
     let headers_clone = headers.clone();
     let payload_clone = payload.clone();
@@ -255,7 +270,7 @@ pub async fn process_responses_streaming_response(
         match result {
             Ok(event) => {
                 // Send data to logger channel (best-effort, ignore send errors)
-                let _ = tx.send(event.data.clone());
+                let _ = tx.send(TimedChunk::new(event.data.clone()));
 
                 let data = if echo_inbound_model && event.data.contains("\"model\"") {
                     match serde_json::from_str::<Value>(&event.data) {
@@ -329,6 +344,7 @@ pub async fn process_responses_streaming_response(
 
 #[cfg(test)]
 mod tests {
+    use super::is_token_delta_event;
     use super::is_ttft_lifecycle_event;
 
     #[test]
@@ -345,5 +361,18 @@ mod tests {
         assert!(!is_ttft_lifecycle_event("response.output_text.delta"));
         assert!(!is_ttft_lifecycle_event("response.completed"));
         assert!(!is_ttft_lifecycle_event(""));
+    }
+
+    #[test]
+    fn decode_timing_counts_only_delta_events() {
+        assert!(is_token_delta_event("response.output_text.delta"));
+        assert!(is_token_delta_event("response.reasoning_text.delta"));
+        assert!(is_token_delta_event(
+            "response.function_call_arguments.delta"
+        ));
+        assert!(!is_token_delta_event("response.output_item.added"));
+        assert!(!is_token_delta_event("response.output_text.done"));
+        assert!(!is_token_delta_event("response.completed"));
+        assert!(!is_token_delta_event(""));
     }
 }

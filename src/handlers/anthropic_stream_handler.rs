@@ -3,12 +3,13 @@ use crate::config::types::ClientConfig;
 use crate::db::records::log_non_streaming_request;
 use crate::handlers::log_utils::{log_stream_interruption, truncate_json};
 use crate::handlers::stream_handler::{
-    extract_error_msg, outcome_to_status, OutcomeSignal, StreamOutcome,
+    extract_error_msg, outcome_to_status, OutcomeSignal, StreamOutcome, TimedChunk,
     STREAM_OUTCOME_UPSTREAM_ERROR,
 };
 use crate::metrics::middleware::get_metrics_sender;
 use crate::metrics::prometheus::{TTFT, TTFT_10M_MAX, TTFT_1H_MAX, TTFT_1M_MAX};
 use crate::metrics::sliding_window;
+use crate::metrics::tps::DecodeWindow;
 use crate::metrics::worker::MetricEvent;
 use crate::models::requests::RequestPayload;
 use crate::models::AccessLogMeta;
@@ -155,8 +156,23 @@ fn is_ttft_lifecycle_event(event_type: &str) -> bool {
     matches!(event_type, "message_start" | "ping")
 }
 
+/// `content_block_delta` 携带真实输出 token；`signature_delta` 只是签名，
+/// 不计入 decode 计时。`content_block_start` 只带块元信息（id/name），也不算。
+fn is_token_delta_event(chunk: &Value) -> bool {
+    if chunk.get("type").and_then(|t| t.as_str()) != Some("content_block_delta") {
+        return false;
+    }
+    matches!(
+        chunk
+            .get("delta")
+            .and_then(|d| d.get("type"))
+            .and_then(|t| t.as_str()),
+        Some("text_delta" | "thinking_delta" | "input_json_delta")
+    )
+}
+
 async fn anthropic_stream_logger_task(
-    mut rx: mpsc::UnboundedReceiver<String>,
+    mut rx: mpsc::UnboundedReceiver<TimedChunk>,
     app_state: Arc<AppState>,
     headers: HeaderMap,
     payload: RequestPayload,
@@ -172,9 +188,14 @@ async fn anthropic_stream_logger_task(
     let mut accumulator = AnthropicStreamAccumulator::new();
     let mut _ttft_recorded = false;
     let mut ttft_secs: Option<f64> = None;
+    let mut decode_window = DecodeWindow::default();
     let mut saw_terminal = false;
 
-    while let Some(chunk_str) = rx.recv().await {
+    while let Some(TimedChunk {
+        data: chunk_str,
+        received_at,
+    }) = rx.recv().await
+    {
         let chunk: Value = match serde_json::from_str(&chunk_str) {
             Ok(v) => v,
             Err(e) => {
@@ -187,6 +208,9 @@ async fn anthropic_stream_logger_task(
         };
 
         let event_type = chunk.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if is_token_delta_event(&chunk) {
+            decode_window.observe(received_at);
+        }
 
         if !_ttft_recorded && !is_ttft_lifecycle_event(event_type) {
             _ttft_recorded = true;
@@ -284,6 +308,7 @@ async fn anthropic_stream_logger_task(
         .await;
 
         let total_elapsed = start_time.elapsed().as_secs_f64();
+        let tps_secs = decode_window.secs();
         if let Some(sender) = get_metrics_sender() {
             let event = MetricEvent {
                 endpoint,
@@ -294,7 +319,7 @@ async fn anthropic_stream_logger_task(
                 is_success: !upstream_error,
                 completion_tokens,
                 prompt_tokens,
-                elapsed: Some(total_elapsed),
+                tps_secs,
             };
             let _ = sender.try_send(event);
         }
@@ -344,7 +369,7 @@ pub async fn process_anthropic_streaming_response(
     let stream = response.bytes_stream();
 
     // Setup logger channel
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::unbounded_channel::<TimedChunk>();
     let app_state_clone = app_state.clone();
     let headers_clone = headers.clone();
     let payload_clone = payload.clone();
@@ -388,7 +413,7 @@ pub async fn process_anthropic_streaming_response(
         match result {
             Ok(event) => {
                 // Send data to logger channel (best-effort, ignore send errors)
-                let _ = tx.send(event.data.clone());
+                let _ = tx.send(TimedChunk::new(event.data.clone()));
 
                 let data = if echo_inbound_model && event.data.contains("\"model\"") {
                     match serde_json::from_str::<Value>(&event.data) {
@@ -466,6 +491,43 @@ mod tests {
         assert!(!is_ttft_lifecycle_event("content_block_start"));
         assert!(!is_ttft_lifecycle_event("content_block_delta"));
         assert!(!is_ttft_lifecycle_event(""));
+    }
+
+    #[test]
+    fn decode_timing_counts_only_content_deltas() {
+        let text = json!({
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": "hi"}
+        });
+        assert!(is_token_delta_event(&text));
+
+        let thinking = json!({
+            "type": "content_block_delta",
+            "delta": {"type": "thinking_delta", "thinking": "..."}
+        });
+        assert!(is_token_delta_event(&thinking));
+
+        let tool_args = json!({
+            "type": "content_block_delta",
+            "delta": {"type": "input_json_delta", "partial_json": "{\"a\":"}
+        });
+        assert!(is_token_delta_event(&tool_args));
+
+        let signature = json!({
+            "type": "content_block_delta",
+            "delta": {"type": "signature_delta", "signature": "sig"}
+        });
+        assert!(!is_token_delta_event(&signature));
+
+        let block_start = json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""}
+        });
+        assert!(!is_token_delta_event(&block_start));
+
+        let message_start = json!({"type": "message_start"});
+        assert!(!is_token_delta_event(&message_start));
     }
 
     #[test]

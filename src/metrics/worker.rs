@@ -33,6 +33,7 @@ use crate::metrics::prometheus::{
     TOKEN_DISTRIBUTION, TPS, TPS_10M_AVG, TPS_1H_AVG, TPS_1M_AVG,
 };
 use crate::metrics::sliding_window;
+use crate::metrics::tps;
 
 /// 指标数据消息 - 从请求处理线程发送到监控线程
 #[derive(Debug, Clone)]
@@ -53,8 +54,10 @@ pub struct MetricEvent {
     pub completion_tokens: Option<u64>,
     /// prompt tokens 数量（用于统计）
     pub prompt_tokens: Option<u64>,
-    /// 请求总耗时（秒），用于 TPS 计算
-    pub elapsed: Option<f64>,
+    /// TPS 计算的时间分母（秒）：
+    /// - 流式请求：首 token 到末 token 的 decode 窗口；
+    /// - 非流式请求：整请求耗时（网关拿不到首 token 时刻，只能给保守下界）。
+    pub tps_secs: Option<f64>,
 }
 
 // ============================================================================
@@ -92,7 +95,7 @@ fn process_metric_event(event: MetricEvent) {
         is_success,
         completion_tokens,
         prompt_tokens,
-        elapsed,
+        tps_secs,
     } = event;
 
     // 更新 Prometheus 计数器
@@ -156,15 +159,20 @@ fn process_metric_event(event: MetricEvent) {
     RPS.with_label_values(&[&endpoint])
         .set(sliding_window::get_rps_1m(&endpoint));
 
-    // 处理 TPS 和 Token 统计（仅当有 usage 信息时）
-    if let (Some(completion), Some(prompt), Some(elapsed_secs)) =
-        (completion_tokens, prompt_tokens, elapsed)
-    {
-        if completion > 0 && elapsed_secs > 0.0 {
-            let tps = completion as f64 / elapsed_secs;
-            TPS.with_label_values(&[&model, &backend]).set(tps);
-            sliding_window::update_tps_windows(tps, &model, &backend);
+    // 处理 TPS 和 Token 统计（仅当有 usage 信息时）。
+    // TPS 样本统一在这里落账：只接受通过最小 token 数 / 最短 decode 窗口 /
+    // 物理上限校验的样本，并以 decode 时长作为权重写入滑动窗口。
+    match (completion_tokens, prompt_tokens) {
+        (Some(completion), Some(prompt)) => {
+            if let Some(decode_secs) = tps_secs {
+                if let Some(tps) = tps::tps_from_tokens(completion, decode_secs) {
+                    TPS.with_label_values(&[&model, &backend]).set(tps);
+                    sliding_window::update_tps_windows(tps, decode_secs, &model, &backend);
+                }
+            }
 
+            // 即使本次样本被过滤也要刷新窗口均值：这样窗口内旧样本过期后
+            // gauge 能回落到 0/新值，不会一直停在历史高位。
             TPS_1M_AVG
                 .with_label_values(&[&model, &backend])
                 .set(sliding_window::get_tps_1m_avg(&model, &backend));
@@ -174,26 +182,27 @@ fn process_metric_event(event: MetricEvent) {
             TPS_1H_AVG
                 .with_label_values(&[&model, &backend])
                 .set(sliding_window::get_tps_1h_avg(&model, &backend));
+
+            TOKENS_TOTAL
+                .with_label_values(&[&model, "completion"])
+                .inc_by(completion as f64);
+            TOKENS_TOTAL
+                .with_label_values(&[&model, "prompt"])
+                .inc_by(prompt as f64);
+
+            // Token distribution histogram for analysis
+            TOKEN_DISTRIBUTION
+                .with_label_values(&[&model, &backend, "prompt"])
+                .observe(prompt as f64);
+            TOKEN_DISTRIBUTION
+                .with_label_values(&[&model, &backend, "completion"])
+                .observe(completion as f64);
         }
-
-        TOKENS_TOTAL
-            .with_label_values(&[&model, "completion"])
-            .inc_by(completion as f64);
-        TOKENS_TOTAL
-            .with_label_values(&[&model, "prompt"])
-            .inc_by(prompt as f64);
-
-        // Token distribution histogram for analysis
-        TOKEN_DISTRIBUTION
-            .with_label_values(&[&model, &backend, "prompt"])
-            .observe(prompt as f64);
-        TOKEN_DISTRIBUTION
-            .with_label_values(&[&model, &backend, "completion"])
-            .observe(completion as f64);
-    } else {
-        TOKENS_MISSING_TOTAL
-            .with_label_values(&[&endpoint, &model, &backend])
-            .inc();
+        _ => {
+            TOKENS_MISSING_TOTAL
+                .with_label_values(&[&endpoint, &model, &backend])
+                .inc();
+        }
     }
 }
 

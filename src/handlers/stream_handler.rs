@@ -4,11 +4,9 @@ use crate::config::types::ClientConfig;
 use crate::db::records::log_non_streaming_request;
 use crate::handlers::log_utils::{log_stream_interruption, truncate_json};
 use crate::metrics::middleware::get_metrics_sender;
-use crate::metrics::prometheus::{
-    TOKENS_TOTAL, TPS, TPS_10M_AVG, TPS_1H_AVG, TPS_1M_AVG, TTFT, TTFT_10M_MAX, TTFT_1H_MAX,
-    TTFT_1M_MAX,
-};
+use crate::metrics::prometheus::{TTFT, TTFT_10M_MAX, TTFT_1H_MAX, TTFT_1M_MAX};
 use crate::metrics::sliding_window;
+use crate::metrics::tps::DecodeWindow;
 use crate::metrics::worker::MetricEvent;
 use crate::models::requests::RequestPayload;
 use crate::models::AccessLogMeta;
@@ -41,6 +39,26 @@ use tracing::{debug, error, Level};
 const STREAM_UPSTREAM_ERROR_SENTINEL: &str = "\u{0}__STREAM_UPSTREAM_ERROR__\u{0}";
 const DEBUG_RAW_BODY_TAIL_LIMIT: usize = 16 * 1024;
 type RawBodyTail = Arc<Mutex<Vec<u8>>>;
+
+/// 送往流式日志任务的 chunk，附带**上游事件到达时**的时间戳。
+///
+/// decode 计时依赖首 token 与末 token 两个时间点，若在日志任务里用
+/// `Instant::now()` 取时间，会把日志任务自身的排队/解析延迟算进去；
+/// 在生产者侧打时间戳可以避免这部分失真。
+#[derive(Debug)]
+pub struct TimedChunk {
+    pub data: String,
+    pub received_at: Instant,
+}
+
+impl TimedChunk {
+    pub fn new(data: String) -> Self {
+        Self {
+            data,
+            received_at: Instant::now(),
+        }
+    }
+}
 
 /// Default maximum silence *between* upstream SSE chunks.
 ///
@@ -283,6 +301,35 @@ struct StreamAccumulator {
     tool_calls: HashMap<u64, ToolCallAccumulator>,
 }
 
+/// delta 是否携带真实输出 token。
+///
+/// role、空 content、空 arguments 等协议/占位块不算 token，否则会把
+/// decode 窗口的起点提前到“预填充完成但还没出字”的时刻。
+fn chat_delta_has_output_tokens(delta: &Value) -> bool {
+    ["content", "reasoning", "reasoning_content", "refusal"]
+        .iter()
+        .any(|key| {
+            delta
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|text| !text.is_empty())
+        })
+        || delta
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .is_some_and(|tool_calls| {
+                tool_calls.iter().any(|tool_call| {
+                    tool_call.get("function").is_some_and(|func| {
+                        ["name", "arguments"].iter().any(|key| {
+                            func.get(*key)
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|text| !text.is_empty())
+                        })
+                    })
+                })
+            })
+}
+
 impl StreamAccumulator {
     fn new() -> Self {
         Self {
@@ -367,7 +414,7 @@ impl StreamAccumulator {
 }
 
 async fn stream_logger_task(
-    mut rx: mpsc::UnboundedReceiver<String>,
+    mut rx: mpsc::UnboundedReceiver<TimedChunk>,
     app_state: Arc<AppState>,
     headers: HeaderMap,
     payload: RequestPayload,
@@ -388,9 +435,14 @@ async fn stream_logger_task(
     let mut captured_finish_reason: Option<String> = None;
     let mut _ttft_recorded = false;
     let mut ttft_secs: Option<f64> = None;
+    let mut decode_window = DecodeWindow::default();
     let mut stream_failed = false;
 
-    while let Some(chunk_str) = rx.recv().await {
+    while let Some(TimedChunk {
+        data: chunk_str,
+        received_at,
+    }) = rx.recv().await
+    {
         // The upstream SSE stream terminated with an error; record the request
         // as unsuccessful but do not treat the sentinel as stream content.
         if chunk_str == STREAM_UPSTREAM_ERROR_SENTINEL {
@@ -449,36 +501,11 @@ async fn stream_logger_task(
         }
         last_chunk = Some(chunk.clone());
 
-        // Capture Usage (often in the last chunk)
+        // Capture Usage (often in the last chunk).
+        // TPS / token 计数统一由 metrics worker 处理，避免流式路径与
+        // MetricEvent 重复记账（chat 流式此前会同时在这里和 worker 各记一次）。
         if let Some(u) = chunk.get("usage") {
             captured_usage = Some(u.clone());
-            // Record TPS when we have usage info
-            if let (Some(completion), Some(prompt)) = (
-                u.get("completion_tokens").and_then(|v| v.as_u64()),
-                u.get("prompt_tokens").and_then(|v| v.as_u64()),
-            ) {
-                let elapsed = start_time.elapsed().as_secs_f64();
-                if completion > 0 && elapsed > 0.0 {
-                    let tps = completion as f64 / elapsed;
-                    TPS.with_label_values(&[&model, &backend]).set(tps);
-                    sliding_window::update_tps_windows(tps, &model, &backend);
-                    TPS_1M_AVG
-                        .with_label_values(&[&model, &backend])
-                        .set(sliding_window::get_tps_1m_avg(&model, &backend));
-                    TPS_10M_AVG
-                        .with_label_values(&[&model, &backend])
-                        .set(sliding_window::get_tps_10m_avg(&model, &backend));
-                    TPS_1H_AVG
-                        .with_label_values(&[&model, &backend])
-                        .set(sliding_window::get_tps_1h_avg(&model, &backend));
-                }
-                TOKENS_TOTAL
-                    .with_label_values(&[&model, "completion"])
-                    .inc_by(completion as f64);
-                TOKENS_TOTAL
-                    .with_label_values(&[&model, "prompt"])
-                    .inc_by(prompt as f64);
-            }
         }
 
         if let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) {
@@ -486,6 +513,20 @@ async fn stream_logger_task(
                 // Capture Finish Reason
                 if let Some(fr) = choice.get("finish_reason").and_then(|s| s.as_str()) {
                     captured_finish_reason = Some(fr.to_string());
+                }
+
+                let has_output_tokens = if is_chat {
+                    choice
+                        .get("delta")
+                        .is_some_and(chat_delta_has_output_tokens)
+                } else {
+                    choice
+                        .get("text")
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|text| !text.is_empty())
+                };
+                if has_output_tokens {
+                    decode_window.observe(received_at);
                 }
 
                 if is_chat {
@@ -584,6 +625,9 @@ async fn stream_logger_task(
         // 发送完整流式延迟指标
         let total_elapsed = start_time.elapsed().as_secs_f64();
 
+        // decode 窗口只覆盖首 token → 末 token，不计排队/prefill。
+        let tps_secs = decode_window.secs();
+
         // 提取 usage 信息
         let (completion_tokens, prompt_tokens) = captured_usage
             .as_ref()
@@ -605,7 +649,7 @@ async fn stream_logger_task(
                 is_success: !stream_failed,
                 completion_tokens,
                 prompt_tokens,
-                elapsed: Some(total_elapsed),
+                tps_secs,
             };
             let _ = sender.try_send(event);
         }
@@ -876,7 +920,7 @@ pub async fn process_streaming_response(
     };
 
     // Setup logger channel (String instead of Value)
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::unbounded_channel::<TimedChunk>();
     let app_state_clone = app_state.clone();
     let headers_clone = headers.clone();
     let payload_clone = payload.clone();
@@ -977,7 +1021,7 @@ pub async fn process_streaming_response(
                             let flush_chunk =
                                 json!({"choices": [{"index": 0, "delta": flush_delta}]});
                             if let Ok(flush_str) = simd_json::to_string(&flush_chunk) {
-                                let _ = tx.send(flush_str.clone());
+                                let _ = tx.send(TimedChunk::new(flush_str.clone()));
                                 let flush_event = Event::default().data(flush_str);
                                 return stream::iter(vec![
                                     Ok::<_, std::io::Error>(flush_event),
@@ -1021,7 +1065,7 @@ pub async fn process_streaming_response(
                         }
 
                         let json_str = simd_json::to_string(&value).unwrap_or_default();
-                        let _ = tx.send(json_str.clone());
+                        let _ = tx.send(TimedChunk::new(json_str.clone()));
                         stream::iter(vec![Ok(Event::default().data(json_str))])
                     } else {
                         stream::iter(vec![Ok(Event::default().data(data_str))])
@@ -1036,10 +1080,10 @@ pub async fn process_streaming_response(
                             rewrite_chunk_model(&mut value, &inbound_model_name);
                         }
                         let json_str = simd_json::to_string(&value).unwrap_or(data_str);
-                        let _ = tx.send(json_str.clone());
+                        let _ = tx.send(TimedChunk::new(json_str.clone()));
                         stream::iter(vec![Ok(Event::default().data(json_str))])
                     } else {
-                        let _ = tx.send(data_str.clone());
+                        let _ = tx.send(TimedChunk::new(data_str.clone()));
                         stream::iter(vec![Ok(Event::default().data(data_str))])
                     }
                 } else if echo_inbound_model && has_model_field_marker(&event.data) {
@@ -1048,15 +1092,15 @@ pub async fn process_streaming_response(
                     if let Ok(mut value) = unsafe { simd_json::from_str::<Value>(&mut data_str) } {
                         rewrite_chunk_model(&mut value, &inbound_model_name);
                         let json_str = simd_json::to_string(&value).unwrap_or(data_str);
-                        let _ = tx.send(json_str.clone());
+                        let _ = tx.send(TimedChunk::new(json_str.clone()));
                         stream::iter(vec![Ok(Event::default().data(json_str))])
                     } else {
-                        let _ = tx.send(data_str.clone());
+                        let _ = tx.send(TimedChunk::new(data_str.clone()));
                         stream::iter(vec![Ok(Event::default().data(data_str))])
                     }
                 } else {
                     // Fast path: 无需任何转换，直接透传 event.data
-                    let _ = tx.send(event.data.clone());
+                    let _ = tx.send(TimedChunk::new(event.data.clone()));
                     stream::iter(vec![Ok(Event::default().data(event.data))])
                 }
             }
@@ -1115,7 +1159,7 @@ pub async fn process_streaming_response(
                 // Notify the logger task that this stream failed upstream,
                 // so its MetricEvent records the request as unsuccessful and
                 // the success-rate metrics reflect the error.
-                let _ = tx.send(STREAM_UPSTREAM_ERROR_SENTINEL.to_string());
+                let _ = tx.send(TimedChunk::new(STREAM_UPSTREAM_ERROR_SENTINEL.to_string()));
                 stream::iter(vec![
                     Ok(Event::default().data(err_str)),
                 ])
@@ -1266,6 +1310,32 @@ mod tests {
         ));
         assert!(!has_empty_choices_marker(r#"{"usage":{}}"#));
         assert!(!has_empty_choices_marker(r#"{"choices":[{}],"note":"[]"}"#));
+    }
+
+    #[test]
+    fn chat_delta_token_detection_ignores_role_only_chunks() {
+        assert!(!chat_delta_has_output_tokens(&json!({})));
+        assert!(!chat_delta_has_output_tokens(
+            &json!({"role": "assistant", "content": ""})
+        ));
+        assert!(!chat_delta_has_output_tokens(&json!({"content": ""})));
+        assert!(!chat_delta_has_output_tokens(&json!({
+            "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                            "function": {"name": "", "arguments": ""}}]
+        })));
+
+        assert!(chat_delta_has_output_tokens(&json!({"content": "Hello"})));
+        assert!(chat_delta_has_output_tokens(&json!({"reasoning": "think"})));
+        assert!(chat_delta_has_output_tokens(
+            &json!({"reasoning_content": "think"})
+        ));
+        assert!(chat_delta_has_output_tokens(&json!({"refusal": "no"})));
+        assert!(chat_delta_has_output_tokens(&json!({
+            "tool_calls": [{"index": 0, "function": {"name": "get_weather"}}]
+        })));
+        assert!(chat_delta_has_output_tokens(&json!({
+            "tool_calls": [{"index": 0, "function": {"arguments": "{\"city\":"}}]
+        })));
     }
 
     #[test]

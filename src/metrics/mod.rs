@@ -9,4 +9,5 @@ pub mod middleware;
 pub mod model_backends;
 pub mod prometheus;
 pub mod sliding_window;
+pub mod tps;
 pub mod worker;

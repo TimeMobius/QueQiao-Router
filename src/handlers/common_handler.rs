@@ -613,7 +613,8 @@ async fn process_non_streaming_response(
                         is_success: true,
                         completion_tokens: Some(completion),
                         prompt_tokens: Some(prompt),
-                        elapsed: Some(elapsed),
+                        // 非流式没有首 token 时刻，只能以整请求耗时作为保守下界。
+                        tps_secs: Some(elapsed),
                     };
                     let _ = sender.try_send(event);
                 }
