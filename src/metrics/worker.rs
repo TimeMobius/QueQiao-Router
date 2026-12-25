@@ -161,13 +161,14 @@ fn process_metric_event(event: MetricEvent) {
 
     // 处理 TPS 和 Token 统计（仅当有 usage 信息时）。
     // TPS 样本统一在这里落账：只接受通过最小 token 数 / 最短 decode 窗口 /
-    // 物理上限校验的样本，并以 decode 时长作为权重写入滑动窗口。
+    // 物理上限校验的样本；窗口内按请求等权平均，样本随窗口过期，
+    // 避免长请求凭 decode 时长压低/主导最近状态。
     match (completion_tokens, prompt_tokens) {
         (Some(completion), Some(prompt)) => {
             if let Some(decode_secs) = tps_secs {
                 if let Some(tps) = tps::tps_from_tokens(completion, decode_secs) {
                     TPS.with_label_values(&[&model, &backend]).set(tps);
-                    sliding_window::update_tps_windows(tps, decode_secs, &model, &backend);
+                    sliding_window::update_tps_windows(tps, &model, &backend);
                 }
             }
 

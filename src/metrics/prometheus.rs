@@ -174,7 +174,7 @@ pub static TPS: once_cell::sync::Lazy<GaugeVec> = once_cell::sync::Lazy::new(|| 
 pub static TPS_1M_AVG: once_cell::sync::Lazy<GaugeVec> = once_cell::sync::Lazy::new(|| {
     register_gauge_vec!(
         "gpt_api_tps_1m_avg",
-        "Token-time weighted average TPS in 1 minute",
+        "Average per-request TPS in 1 minute",
         &["model", "backend"]
     )
     .unwrap()
@@ -183,7 +183,7 @@ pub static TPS_1M_AVG: once_cell::sync::Lazy<GaugeVec> = once_cell::sync::Lazy::
 pub static TPS_10M_AVG: once_cell::sync::Lazy<GaugeVec> = once_cell::sync::Lazy::new(|| {
     register_gauge_vec!(
         "gpt_api_tps_10m_avg",
-        "Token-time weighted average TPS in 10 minutes",
+        "Average per-request TPS in 10 minutes",
         &["model", "backend"]
     )
     .unwrap()
@@ -192,7 +192,7 @@ pub static TPS_10M_AVG: once_cell::sync::Lazy<GaugeVec> = once_cell::sync::Lazy:
 pub static TPS_1H_AVG: once_cell::sync::Lazy<GaugeVec> = once_cell::sync::Lazy::new(|| {
     register_gauge_vec!(
         "gpt_api_tps_1h_avg",
-        "Token-time weighted average TPS in 1 hour",
+        "Average per-request TPS in 1 hour",
         &["model", "backend"]
     )
     .unwrap()
