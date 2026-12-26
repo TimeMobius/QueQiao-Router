@@ -1012,6 +1012,12 @@ pub fn order(
     rows.into_iter().map(|r| r.idx).collect()
 }
 
+/// decode 速度选取优先级（越接近“当前状态”越靠前）：
+/// 1. `recent_tps`：引擎 ITL 计数器两次探测的差分，引擎侧近期真实 decode 速度；
+/// 2. 网关 1 分钟滑动窗口：网关对该 model+backend 最近 60s 的实测样本；
+/// 3. `decode_tps`：引擎 ITL 计数器自启动以来的累计平均，反映的是引擎
+///    长期能力而非当前状态，只在前两者都缺失时作能力兜底；
+/// 4. 候选中位数 → 30.0 默认值。
 fn effective_decode_tps(
     engine: EngineSnapshot,
     model: &str,
@@ -1020,12 +1026,12 @@ fn effective_decode_tps(
 ) -> f64 {
     let raw = if engine.recent_tps > 1.0 {
         engine.recent_tps
-    } else if engine.decode_tps > 1.0 {
-        engine.decode_tps
     } else {
         let tps = sliding_window::get_tps_1m_avg(model, backend);
         if tps > 1.0 {
             tps
+        } else if engine.decode_tps > 1.0 {
+            engine.decode_tps
         } else {
             return if median_decode_tps > 1.0 {
                 median_decode_tps
@@ -1824,6 +1830,65 @@ mod tests {
         // 不传 routing_keys，直接比较 TTFT 相同、TPS 不同的两个实例。
         let order = order(&[slow_decode, fast_decode], None, model, None);
         assert_eq!(order[0], 1, "same TTFT, 20x TPS must win");
+    }
+
+    /// 引擎 recent_tps 缺失时，网关近 1 分钟窗口应压过引擎自启动以来的
+    /// 累计 decode_tps：累计口径可能滞后数小时，不代表当前状态。
+    #[test]
+    fn gateway_recent_window_beats_cumulative_engine_tps() {
+        let snap = EngineSnapshot {
+            available: true,
+            decode_tps: 500.0,
+            itl_samples: 9_999.0,
+            recent_ttft_count: 1.0,
+            recent_at: Some(Instant::now()),
+            rtt_ms: 1.0,
+            updated: Some(Instant::now()),
+            ..EngineSnapshot::default()
+        };
+        sliding_window::update_tps_windows(40.0, "tps-prio-model", "tps-prio-backend");
+        let tps = effective_decode_tps(snap, "tps-prio-model", "tps-prio-backend", 60.0);
+        assert!(
+            tps < 100.0,
+            "gateway 1m window should outrank cumulative engine tps, got {tps}"
+        );
+    }
+
+    /// recent_tps 存在时仍然最高优先，不受窗口/累计值影响。
+    #[test]
+    fn recent_tps_still_wins_over_everything() {
+        let snap = EngineSnapshot {
+            available: true,
+            recent_tps: 120.0,
+            decode_tps: 500.0,
+            itl_samples: 9_999.0,
+            recent_ttft_count: 1.0,
+            recent_at: Some(Instant::now()),
+            rtt_ms: 1.0,
+            updated: Some(Instant::now()),
+            ..EngineSnapshot::default()
+        };
+        sliding_window::update_tps_windows(40.0, "tps-recent-model", "tps-recent-backend");
+        let tps = effective_decode_tps(snap, "tps-recent-model", "tps-recent-backend", 60.0);
+        assert!(tps > 100.0, "recent_tps must win, got {tps}");
+    }
+
+    /// 窗口与 recent_tps 都缺失时，累计 decode_tps 仍作能力兜底，
+    /// 并向候选中位数收缩（小 itl_samples 时收缩明显）。
+    #[test]
+    fn cumulative_engine_tps_used_when_gateway_window_empty() {
+        let snap = EngineSnapshot {
+            available: true,
+            decode_tps: 500.0,
+            itl_samples: 10.0,
+            ..EngineSnapshot::default()
+        };
+        // shrink(500, 10, 60, 20) = (500*10 + 60*20) / 30 ≈ 206.7
+        let tps = effective_decode_tps(snap, "tps-fallback-model", "tps-fallback-backend", 60.0);
+        assert!(
+            (tps - 206.7).abs() < 1.0,
+            "cumulative engine tps should be shrunk toward median, got {tps}"
+        );
     }
 
     #[test]
