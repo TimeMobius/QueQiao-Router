@@ -71,7 +71,14 @@ cost_i = w_p * prefill_i/median_prefill
 
 引擎指标来自 vLLM/SGLang `/metrics`，延迟 30s 过期。近期值（recent TTFT/TPS/prefill/queue/hit）各自携带采样时间，
 超过 120s 视为未知，不再由新一轮探测整组覆盖；decode/TTFT 的选值顺序为
-`recent → 网关 1m 窗口 → 累计均值 → 候选中位数`，累计均值只作冷启动兜底。缺失时：
+`recent → 网关 1m 窗口 → 累计均值 → 候选中位数`，累计均值只作冷启动兜底。
+
+- decode：优先使用 ITL 直方图的 recent 差分；缺少 ITL 时用
+  `Δgeneration_tokens_total / Δt / 平均 running` 估算单请求速度（不再把总生成吞吐当单请求 TPS）；
+- prefill：只使用 `recent_prefill_tps`（非缓存 token / prefill 时间）；缺少 prefill 直方图时，
+  用近期 TTFT/queue 与每请求非缓存 prompt token 推导低置信 prefill 速率，不再用
+  `prompt_tokens_total / Δt` 的总 prompt 吞吐代替；
+- 缺失时：
 
 - prefill/TPS 信号权重降低；
 - KV 不做硬门；

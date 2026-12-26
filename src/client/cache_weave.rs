@@ -268,7 +268,6 @@ struct EngineSnapshot {
     running: f64,
     waiting: f64,
     kv_usage: f64,
-    prefill_tps: f64,
     decode_tps: f64,
     hit_rate: f64,
     hit_queries: f64,
@@ -426,7 +425,7 @@ pub fn order(
                 if let Some((tps, _)) = decode_tps_source(&e, model, &client.name) {
                     known_decode_tps.push(tps);
                 }
-                if let Some(prefill) = prefill_tps_raw(&e) {
+                if let Some(prefill) = e.valid_recent_prefill() {
                     known_prefill_tps.push(prefill);
                 }
                 if let Some(queue_ms) = e.valid_recent_queue() {
@@ -522,7 +521,7 @@ pub fn order(
         // 缓存省下的 prefill 毫秒数：这是迁移到别处会损失的实际代价（含未来轮次）。
         let prefill_tps_for_value = engine
             .and_then(|e| effective_prefill_tps(&e, median_prefill_tps))
-            .unwrap_or_else(|| median_prefill_tps.max(1.0));
+            .unwrap_or(median_prefill_tps);
         let cache_value_ms = if cache_ratio > 0.0 && prefill_tps_for_value > 1.0 {
             let hit_tokens = prompt_tokens * cache_ratio;
             let saved_ms = hit_tokens / prefill_tps_for_value * 1000.0;
@@ -1074,20 +1073,13 @@ fn effective_decode_tps(
     shrink(raw, samples, median_decode_tps, 20.0).max(1.0)
 }
 
-/// 原始 prefill 速率：recent（TTL 内）优先，其次最近 scrape 的
-/// prompt-token 吞吐 `prefill_tps`。用于计算候选中位数，不做 shrink。
-fn prefill_tps_raw(engine: &EngineSnapshot) -> Option<f64> {
-    engine.valid_recent_prefill().or_else(|| {
-        (engine.prefill_tps.is_finite() && engine.prefill_tps > 1.0).then_some(engine.prefill_tps)
-    })
-}
-
-/// 实际参与代价/门控的 prefill 速率：recent 值按 recent 样本数向中位数收缩。
+/// 实际参与代价/门控的 prefill 速率：只使用引擎近期 prefill 直方图，
+/// 按 recent 样本数向候选中位数收缩。prefill_tps（总 prompt 吞吐）不再
+/// 作为单请求 prefill 速率的兜底，避免把缓存命中/并发吞吐误当成 prefill 速度。
 fn effective_prefill_tps(engine: &EngineSnapshot, median_prefill_tps: f64) -> Option<f64> {
-    if let Some(value) = engine.valid_recent_prefill() {
-        return Some(shrink(value, engine.recent_prefill_count, median_prefill_tps, 20.0).max(1.0));
-    }
-    (engine.prefill_tps.is_finite() && engine.prefill_tps > 1.0).then_some(engine.prefill_tps)
+    engine
+        .valid_recent_prefill()
+        .map(|value| shrink(value, engine.recent_prefill_count, median_prefill_tps, 20.0).max(1.0))
 }
 
 /// TTFT 原始值（毫秒）与对应样本数：recent → 网关 1m → 累计。
@@ -1477,9 +1469,6 @@ fn build_snapshot(
     if let Some((prev, at)) = previous {
         let dt = at.elapsed().as_secs_f64();
         if dt > 0.2 {
-            if let (Some(cur), Some(prev)) = (raw.prompt_tokens, prev.prompt_tokens) {
-                snap.prefill_tps = ((cur - prev).max(0.0) / dt).max(0.0);
-            }
             if let (Some(cur_sum), Some(prev_sum), Some(cur_count), Some(prev_count)) =
                 (raw.ttft_sum, prev.ttft_sum, raw.ttft_count, prev.ttft_count)
             {
@@ -1533,8 +1522,21 @@ fn build_snapshot(
                 }
             }
             if snap.decode_tps <= 1.0 {
-                if let (Some(cur), Some(prev)) = (raw.generation_tokens, prev.generation_tokens) {
-                    snap.decode_tps = ((cur - prev).max(0.0) / dt).max(0.0);
+                if let (Some(cur_gen), Some(prev_gen)) =
+                    (raw.generation_tokens, prev.generation_tokens)
+                {
+                    // 没有 ITL 直方图时，generation_tokens_total 是整个引擎所有并发
+                    // 请求的总生成吞吐；除以区间平均 running 才是单请求 decode 速度。
+                    let prev_running = prev
+                        .running
+                        .unwrap_or_else(|| raw.running.unwrap_or(0.0))
+                        .max(0.0);
+                    let cur_running = raw.running.unwrap_or(prev_running).max(0.0);
+                    let avg_running = ((prev_running + cur_running) / 2.0).max(1.0);
+                    let total_tps = ((cur_gen - prev_gen).max(0.0) / dt).max(0.0);
+                    if total_tps > 0.0 {
+                        snap.decode_tps = (total_tps / avg_running).clamp(1.0, 10_000.0);
+                    }
                 }
             }
             if let (Some(hits), Some(prev_hits), Some(queries), Some(prev_queries)) =
@@ -1546,6 +1548,34 @@ fn build_snapshot(
                     snap.hit_queries = dq;
                     snap.hit_rate = (dh / dq).clamp(0.0, 1.0);
                     snap.hit_at = Some(now);
+                }
+            }
+            // 没有 request_prefill_time 直方图（或本轮无 prefill 样本）时，
+            // 用近期 TTFT/queue 与每请求非缓存 prompt token 推导低置信 prefill 速率：
+            // avg_uncached_per_req / (TTFT - queue)。没有 queue 样本时保守地不扣 queue。
+            if snap.recent_prefill_at.is_none()
+                && snap.recent_ttft_count > 0.0
+                && snap.recent_ttft_ms > 0.0
+            {
+                if let (Some(cur_prompt), Some(prev_prompt)) =
+                    (raw.prompt_tokens, prev.prompt_tokens)
+                {
+                    let dp = (cur_prompt - prev_prompt).max(0.0);
+                    let dh = (raw.hits.unwrap_or(0.0) - prev.hits.unwrap_or(0.0)).max(0.0);
+                    let uncached = (dp - dh).max(0.0);
+                    let avg_uncached = uncached / snap.recent_ttft_count;
+                    let queue_ms = if snap.recent_queue_count > 0.0 {
+                        snap.recent_queue_ms
+                    } else {
+                        0.0
+                    };
+                    let prefill_secs = (snap.recent_ttft_ms - queue_ms).max(0.0) / 1000.0;
+                    if avg_uncached > 0.0 && prefill_secs > 0.0001 {
+                        snap.recent_prefill_tps =
+                            (avg_uncached / prefill_secs).clamp(1.0, 1_000_000.0);
+                        snap.recent_prefill_count = snap.recent_ttft_count;
+                        snap.recent_prefill_at = Some(now);
+                    }
                 }
             }
         }
@@ -1819,7 +1849,6 @@ mod tests {
         idle.recent_prefill_tps = 8_000.0;
         idle.recent_prefill_count = 100.0;
         idle.recent_prefill_at = Some(Instant::now());
-        idle.prefill_tps = 8_000.0;
         ENGINE.insert("cw-hot-home".to_string(), hot);
         ENGINE.insert("cw-idle-alt".to_string(), idle);
         let k = vec![("short prompt".to_string(), 4_000usize, 0usize)];
@@ -2113,12 +2142,10 @@ mod tests {
         slow_engine.recent_prefill_tps = 1_000.0;
         slow_engine.recent_prefill_count = 100.0;
         slow_engine.recent_prefill_at = Some(Instant::now());
-        slow_engine.prefill_tps = 1_000.0;
         let mut fast_engine = engine(500.0, 50.0);
         fast_engine.recent_prefill_tps = 8_000.0;
         fast_engine.recent_prefill_count = 100.0;
         fast_engine.recent_prefill_at = Some(Instant::now());
-        fast_engine.prefill_tps = 8_000.0;
         ENGINE.insert("cw-slow-net".to_string(), slow_engine);
         ENGINE.insert("cw-fast-net".to_string(), fast_engine);
 
@@ -2508,6 +2535,68 @@ vllm:cache_config_info{enable_prefix_caching="True",block_size="16"} 1.0
             (tps - 304.35).abs() < 0.5,
             "recent prefill sample count must drive shrink, got {tps}"
         );
+    }
+
+    #[test]
+    fn generation_tokens_fallback_divides_by_average_running() {
+        let prev_raw = RawMetrics {
+            engine: true,
+            generation_tokens: Some(100.0),
+            running: Some(4.0),
+            ..RawMetrics::default()
+        };
+        let cur_raw = RawMetrics {
+            engine: true,
+            generation_tokens: Some(180.0),
+            running: Some(6.0),
+            ..RawMetrics::default()
+        };
+        let at = Instant::now() - Duration::from_secs(2);
+        let snap = build_snapshot(&cur_raw, Some(&(prev_raw, at)), None, 1.0);
+        // Δgeneration=80 / 2s = 40 tok/s 总吞吐；平均 running=5 => 8 tok/s/请求。
+        assert!(
+            (snap.decode_tps - 8.0).abs() < 0.5,
+            "generation fallback must divide by avg running, got {}",
+            snap.decode_tps
+        );
+    }
+
+    #[test]
+    fn ttft_queue_derive_recent_prefill_without_prefill_histogram() {
+        let prev_raw = RawMetrics {
+            engine: true,
+            ttft_sum: Some(10.0),
+            ttft_count: Some(10.0),
+            queue_sum: Some(2.0),
+            queue_count: Some(10.0),
+            prompt_tokens: Some(1_000.0),
+            hits: Some(200.0),
+            ..RawMetrics::default()
+        };
+        let cur_raw = RawMetrics {
+            engine: true,
+            ttft_sum: Some(12.0),
+            ttft_count: Some(20.0),
+            queue_sum: Some(2.5),
+            queue_count: Some(20.0),
+            prompt_tokens: Some(1_600.0),
+            hits: Some(400.0),
+            ..RawMetrics::default()
+        };
+        let at = Instant::now() - Duration::from_secs(10);
+        let snap = build_snapshot(&cur_raw, Some(&(prev_raw, at)), None, 1.0);
+
+        // recent TTFT=200ms，queue=50ms，prefill≈150ms；
+        // 每请求非缓存 prompt=(600-200)/10=40 => 40/0.15 ≈ 266.67 tok/s。
+        assert!((snap.recent_ttft_ms - 200.0).abs() < 1.0);
+        assert!((snap.recent_queue_ms - 50.0).abs() < 1.0);
+        assert!(
+            (snap.recent_prefill_tps - 266.67).abs() < 2.0,
+            "derived prefill tps={}",
+            snap.recent_prefill_tps
+        );
+        assert_eq!(snap.recent_prefill_count, 10.0);
+        assert!(snap.recent_prefill_at.is_some());
     }
 
     #[test]
