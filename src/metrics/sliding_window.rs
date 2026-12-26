@@ -187,6 +187,11 @@ pub fn get_ttft_1m_avg(model: &str, backend: &str) -> f64 {
     TTFT_WINDOWS_1M.get(&key).map(|w| w.avg()).unwrap_or(0.0)
 }
 
+pub fn get_ttft_1m_count(model: &str, backend: &str) -> usize {
+    let key = make_key(model, backend);
+    TTFT_WINDOWS_1M.get(&key).map(|w| w.count()).unwrap_or(0)
+}
+
 pub fn get_ttft_1m_max(model: &str, backend: &str) -> f64 {
     let key = make_key(model, backend);
     TTFT_WINDOWS_1M.get(&key).map(|w| w.max()).unwrap_or(0.0)
@@ -203,6 +208,11 @@ pub fn get_ttft_1h_max(model: &str, backend: &str) -> f64 {
 pub fn get_latency_1m_avg(model: &str, backend: &str) -> f64 {
     let key = make_key(model, backend);
     LATENCY_WINDOWS_1M.get(&key).map(|w| w.avg()).unwrap_or(0.0)
+}
+
+pub fn get_latency_1m_count(model: &str, backend: &str) -> usize {
+    let key = make_key(model, backend);
+    LATENCY_WINDOWS_1M.get(&key).map(|w| w.count()).unwrap_or(0)
 }
 
 pub fn get_latency_1m_max(model: &str, backend: &str) -> f64 {
@@ -224,6 +234,10 @@ pub fn get_latency_1h_max(model: &str, backend: &str) -> f64 {
 pub fn get_tps_1m_avg(model: &str, backend: &str) -> f64 {
     let key = make_key(model, backend);
     TPS_WINDOWS_1M.get(&key).map(|w| w.avg()).unwrap_or(0.0)
+}
+pub fn get_tps_1m_count(model: &str, backend: &str) -> usize {
+    let key = make_key(model, backend);
+    TPS_WINDOWS_1M.get(&key).map(|w| w.count()).unwrap_or(0)
 }
 pub fn get_tps_10m_avg(model: &str, backend: &str) -> f64 {
     let key = make_key(model, backend);

@@ -69,7 +69,9 @@ cost_i = w_p * prefill_i/median_prefill
 
 ## 5. 引擎指标与降级
 
-引擎指标来自 vLLM/SGLang `/metrics`，延迟 30s 过期。缺失时：
+引擎指标来自 vLLM/SGLang `/metrics`，延迟 30s 过期。近期值（recent TTFT/TPS/prefill/queue/hit）各自携带采样时间，
+超过 120s 视为未知，不再由新一轮探测整组覆盖；decode/TTFT 的选值顺序为
+`recent → 网关 1m 窗口 → 累计均值 → 候选中位数`，累计均值只作冷启动兜底。缺失时：
 
 - prefill/TPS 信号权重降低；
 - KV 不做硬门；

@@ -272,29 +272,38 @@ struct EngineSnapshot {
     decode_tps: f64,
     hit_rate: f64,
     hit_queries: f64,
+    hit_at: Option<Instant>,
     avg_ttft_ms: f64,
-    /// 累计 TTFT 样本数；用于小样本 shrink。
+    /// 累计 TTFT 样本数；用于累计值的小样本 shrink。
     ttft_samples: f64,
     /// 最近一个 scrape 窗口的 TTFT（delta）；0 表示该窗口无新请求。
     recent_ttft_ms: f64,
     recent_ttft_count: f64,
-    /// 累计 ITL 样本数与最近窗口 TPS。
+    recent_ttft_at: Option<Instant>,
+    /// 累计 ITL 样本数与最近窗口 TPS/样本数。
     itl_samples: f64,
     recent_tps: f64,
-    /// 最近窗口 prefill 速率（非缓存 token / prefill 时间）与累计 prefill 样本。
+    recent_itl_samples: f64,
+    recent_tps_at: Option<Instant>,
+    /// 最近窗口 prefill 速率（非缓存 token / prefill 时间）与 prefill 样本数。
     recent_prefill_tps: f64,
+    recent_prefill_count: f64,
+    recent_prefill_at: Option<Instant>,
     prefill_samples: f64,
-    /// 最近窗口样本的采集时间；超过 RECENT_TTL 后近期值视为未知。
-    recent_at: Option<Instant>,
     /// KV 容量推导的最优并发（batch 上限），0 表示未知。
     max_concurrency: f64,
     /// 最近窗口的每个请求平均排队时间。
     recent_queue_ms: f64,
     recent_queue_count: f64,
+    recent_queue_at: Option<Instant>,
     avg_prompt_tokens: f64,
     queue_ms: f64,
     rtt_ms: f64,
     updated: Option<Instant>,
+}
+
+fn recent_ttl_ok(at: Option<Instant>) -> bool {
+    at.is_some_and(|t| t.elapsed() <= RECENT_TTL)
 }
 
 impl EngineSnapshot {
@@ -304,6 +313,39 @@ impl EngineSnapshot {
                 .updated
                 .map(|t| t.elapsed() <= ENGINE_STALE)
                 .unwrap_or(false)
+    }
+
+    fn valid_recent_ttft(&self) -> Option<f64> {
+        (self.recent_ttft_count > 0.0
+            && self.recent_ttft_ms.is_finite()
+            && self.recent_ttft_ms > 0.0
+            && recent_ttl_ok(self.recent_ttft_at))
+        .then_some(self.recent_ttft_ms)
+    }
+
+    fn valid_recent_tps(&self) -> Option<f64> {
+        (self.recent_tps.is_finite() && self.recent_tps > 1.0 && recent_ttl_ok(self.recent_tps_at))
+            .then_some(self.recent_tps)
+    }
+
+    fn valid_recent_prefill(&self) -> Option<f64> {
+        (self.recent_prefill_tps.is_finite()
+            && self.recent_prefill_tps > 1.0
+            && recent_ttl_ok(self.recent_prefill_at))
+        .then_some(self.recent_prefill_tps)
+    }
+
+    fn valid_recent_queue(&self) -> Option<f64> {
+        (self.recent_queue_count > 0.0
+            && self.recent_queue_ms.is_finite()
+            && self.recent_queue_ms >= 0.0
+            && recent_ttl_ok(self.recent_queue_at))
+        .then_some(self.recent_queue_ms)
+    }
+
+    fn valid_recent_hit_rate(&self) -> Option<f64> {
+        (self.hit_queries > 0.0 && self.hit_rate.is_finite() && recent_ttl_ok(self.hit_at))
+            .then_some(self.hit_rate)
     }
 }
 
@@ -366,29 +408,29 @@ pub fn order(
     }
 
     // 冷启动对称化：没有引擎历史样本的实例用候选内中位数，避免“永远没机会被选中”。
+    // 中位数优先使用 TTL 内的 recent / 网关窗口，累计值只作为最后兜底。
     let mut known_ttfts: Vec<f64> = Vec::new();
     let mut known_prompts: Vec<f64> = Vec::new();
     let mut known_decode_tps: Vec<f64> = Vec::new();
     let mut known_prefill_tps: Vec<f64> = Vec::new();
+    let mut known_recent_queue_ms: Vec<f64> = Vec::new();
     for client in clients {
         if let Some(e) = ENGINE.get(&client.name).map(|s| *s) {
             if e.fresh() {
-                if e.avg_ttft_ms > 0.0 {
-                    known_ttfts.push(e.avg_ttft_ms);
+                if let Some((ms, _)) = ttft_source(&e, model, &client.name) {
+                    known_ttfts.push(ms);
                 }
                 if e.avg_prompt_tokens > 1.0 {
                     known_prompts.push(e.avg_prompt_tokens);
                 }
-                if e.decode_tps > 1.0 {
-                    known_decode_tps.push(e.decode_tps);
+                if let Some((tps, _)) = decode_tps_source(&e, model, &client.name) {
+                    known_decode_tps.push(tps);
                 }
-                let prefill = if e.recent_prefill_tps > 1.0 {
-                    e.recent_prefill_tps
-                } else {
-                    e.prefill_tps
-                };
-                if prefill > 1.0 {
+                if let Some(prefill) = prefill_tps_raw(&e) {
                     known_prefill_tps.push(prefill);
+                }
+                if let Some(queue_ms) = e.valid_recent_queue() {
+                    known_recent_queue_ms.push(queue_ms);
                 }
             }
         }
@@ -397,10 +439,12 @@ pub fn order(
     known_prompts.sort_by(f64::total_cmp);
     known_decode_tps.sort_by(f64::total_cmp);
     known_prefill_tps.sort_by(f64::total_cmp);
+    known_recent_queue_ms.sort_by(f64::total_cmp);
     let median_ttft_ms = median_value(&known_ttfts).unwrap_or(80.0);
     let median_avg_prompt = median_value(&known_prompts).unwrap_or(0.0);
     let median_decode_tps = median_value(&known_decode_tps).unwrap_or(0.0);
     let median_prefill_tps = median_value(&known_prefill_tps).unwrap_or(0.0);
+    let median_recent_queue_ms = median_value(&known_recent_queue_ms).unwrap_or(0.0);
 
     // 在任何 retain 之前用候选快照估算全局 burst，供打分/门/长粘使用。
     let mut burst_inflight = 0.0f64;
@@ -476,11 +520,9 @@ pub fn order(
         };
 
         // 缓存省下的 prefill 毫秒数：这是迁移到别处会损失的实际代价（含未来轮次）。
-        let prefill_tps_for_value = match engine {
-            Some(e) if e.recent_prefill_tps > 1.0 => e.recent_prefill_tps,
-            Some(e) if e.prefill_tps > 1.0 => e.prefill_tps,
-            _ => median_prefill_tps.max(1.0),
-        };
+        let prefill_tps_for_value = engine
+            .and_then(|e| effective_prefill_tps(&e, median_prefill_tps))
+            .unwrap_or_else(|| median_prefill_tps.max(1.0));
         let cache_value_ms = if cache_ratio > 0.0 && prefill_tps_for_value > 1.0 {
             let hit_tokens = prompt_tokens * cache_ratio;
             let saved_ms = hit_tokens / prefill_tps_for_value * 1000.0;
@@ -492,36 +534,19 @@ pub fn order(
 
         let (ttft_ms, tps) = match engine {
             Some(e) if e.available => {
-                let recent_valid = e
-                    .recent_at
-                    .map(|t| t.elapsed() <= RECENT_TTL)
-                    .unwrap_or(false)
-                    && (e.recent_ttft_count > 0.0 || e.recent_prefill_tps > 1.0);
+                let recent_valid =
+                    e.valid_recent_ttft().is_some() || e.valid_recent_prefill().is_some();
                 if !recent_valid {
-                    // 没有近期样本（例如只被几个超大冷请求打过）不代表它现在慢：
-                    // 用候选中位数做中性占位，靠真实流量自然恢复，不发探测请求。
-                    let tps = if median_decode_tps > 1.0 {
-                        median_decode_tps
-                    } else if e.decode_tps > 1.0 {
-                        e.decode_tps
-                    } else {
-                        30.0
-                    };
+                    // 没有近期 TTFT/prefill 样本（例如只被几个超大冷请求打过）不代表它现在慢：
+                    // TTFT 用候选中位数做中性占位；decode 仍按 recent → 网关 → 累计 → 中位数，
+                    // 避免已有 recent_tps/gateway 数据时还退回累计口径。
+                    let tps = effective_decode_tps(e, model, &client.name, median_decode_tps);
                     (median_ttft_ms, tps)
                 } else {
-                    let queue_avg_ms = if e.recent_queue_count > 0.0 {
-                        e.recent_queue_ms
-                    } else {
-                        e.queue_ms
-                    }
-                    .max(0.0);
+                    let queue_avg_ms = queue_baseline(&e, median_recent_queue_ms);
                     let decode_tps =
                         effective_decode_tps(e, model, &client.name, median_decode_tps);
-                    let prefill_tps = if e.recent_prefill_tps > 1.0 {
-                        e.recent_prefill_tps
-                    } else {
-                        e.prefill_tps
-                    };
+                    let prefill_tps = effective_prefill_tps(&e, median_prefill_tps).unwrap_or(0.0);
                     let mut ttft = if prefill_tps > 1.0 {
                         // 负载归一化：用本实例最近的非缓存 prefill 速率，按本次 prompt 长度折算。
                         let uncached_tokens = (prompt_tokens * (1.0 - cache_ratio)).max(0.0);
@@ -534,7 +559,8 @@ pub fn order(
                             };
                         e.rtt_ms + wait_ms + prefill_ms
                     } else {
-                        // 没有 prefill 直方图时，退回最近 TTFT / 累计 shrink。
+                        // 没有 prefill 直方图时，退回 recent TTFT → 网关 1m → 累计，
+                        // 并按来源携带的样本数做小样本 shrink。
                         let avg_prompt = if median_avg_prompt > 1.0 {
                             median_avg_prompt
                         } else {
@@ -545,13 +571,10 @@ pub fn order(
                         } else {
                             1.0
                         };
-                        let raw_ttft_ms = if e.recent_ttft_count > 0.0 {
-                            e.recent_ttft_ms
-                        } else {
-                            e.avg_ttft_ms
-                        };
+                        let (raw_ttft_ms, raw_ttft_samples) =
+                            ttft_source(&e, model, &client.name).unwrap_or((0.0, 0.0));
                         let base_ttft_ms = if raw_ttft_ms > 0.0 {
-                            shrink(raw_ttft_ms, e.ttft_samples, median_ttft_ms, 20.0)
+                            shrink(raw_ttft_ms, raw_ttft_samples, median_ttft_ms, 20.0)
                         } else {
                             median_ttft_ms
                         };
@@ -610,7 +633,7 @@ pub fn order(
         let queue_ms = match engine {
             Some(e) if e.available => {
                 let prefill_est = (ttft_ms * 0.6).max(1.0);
-                e.recent_queue_ms.max(e.queue_ms)
+                queue_baseline(&e, median_recent_queue_ms)
                     + if e.waiting > 0.0 {
                         e.waiting * prefill_est / e.running.max(1.0)
                     } else {
@@ -633,11 +656,9 @@ pub fn order(
         let is_idle = (engine_known || active_known) && waiting == 0.0 && rho <= IDLE_RHO;
 
         // 容量/prefill 门：只影响 primary，不影响 failover 顺序。
-        let engine_prefill = match engine {
-            Some(e) if e.recent_prefill_tps > 1.0 => e.recent_prefill_tps,
-            Some(e) if e.prefill_tps > 1.0 => e.prefill_tps,
-            _ => 0.0,
-        };
+        let engine_prefill = engine
+            .and_then(|e| effective_prefill_tps(&e, median_prefill_tps))
+            .unwrap_or(0.0);
         let gate_ratio = if burst { 1.0 } else { CAP_GATE_RATIO };
         let slow_prefill = uncached_tokens > LONG_PROMPT_TOKENS
             && cache_ratio < 0.60
@@ -1012,6 +1033,25 @@ pub fn order(
     rows.into_iter().map(|r| r.idx).collect()
 }
 
+/// decode 速度来源与样本数：recent → 网关 1m → 累计。
+/// 返回的样本数用于 shrink，必须与来源匹配：recent 用最近窗口样本数，
+/// 网关窗口用窗口内样本数，累计值才用累计样本数。
+fn decode_tps_source(engine: &EngineSnapshot, model: &str, backend: &str) -> Option<(f64, f64)> {
+    if let Some(tps) = engine.valid_recent_tps() {
+        return Some((tps, engine.recent_itl_samples));
+    }
+    let gateway_tps = sliding_window::get_tps_1m_avg(model, backend);
+    if gateway_tps > 1.0 {
+        let count = sliding_window::get_tps_1m_count(model, backend) as f64;
+        return Some((gateway_tps, count));
+    }
+    if engine.decode_tps > 1.0 {
+        Some((engine.decode_tps, engine.itl_samples))
+    } else {
+        None
+    }
+}
+
 /// decode 速度选取优先级（越接近“当前状态”越靠前）：
 /// 1. `recent_tps`：引擎 ITL 计数器两次探测的差分，引擎侧近期真实 decode 速度；
 /// 2. 网关 1 分钟滑动窗口：网关对该 model+backend 最近 60s 的实测样本；
@@ -1024,23 +1064,66 @@ fn effective_decode_tps(
     backend: &str,
     median_decode_tps: f64,
 ) -> f64 {
-    let raw = if engine.recent_tps > 1.0 {
-        engine.recent_tps
-    } else {
-        let tps = sliding_window::get_tps_1m_avg(model, backend);
-        if tps > 1.0 {
-            tps
-        } else if engine.decode_tps > 1.0 {
-            engine.decode_tps
+    let Some((raw, samples)) = decode_tps_source(&engine, model, backend) else {
+        return if median_decode_tps > 1.0 {
+            median_decode_tps
         } else {
-            return if median_decode_tps > 1.0 {
-                median_decode_tps
-            } else {
-                30.0
-            };
-        }
+            30.0
+        };
     };
-    shrink(raw, engine.itl_samples, median_decode_tps, 20.0).max(1.0)
+    shrink(raw, samples, median_decode_tps, 20.0).max(1.0)
+}
+
+/// 原始 prefill 速率：recent（TTL 内）优先，其次最近 scrape 的
+/// prompt-token 吞吐 `prefill_tps`。用于计算候选中位数，不做 shrink。
+fn prefill_tps_raw(engine: &EngineSnapshot) -> Option<f64> {
+    engine.valid_recent_prefill().or_else(|| {
+        (engine.prefill_tps.is_finite() && engine.prefill_tps > 1.0).then_some(engine.prefill_tps)
+    })
+}
+
+/// 实际参与代价/门控的 prefill 速率：recent 值按 recent 样本数向中位数收缩。
+fn effective_prefill_tps(engine: &EngineSnapshot, median_prefill_tps: f64) -> Option<f64> {
+    if let Some(value) = engine.valid_recent_prefill() {
+        return Some(shrink(value, engine.recent_prefill_count, median_prefill_tps, 20.0).max(1.0));
+    }
+    (engine.prefill_tps.is_finite() && engine.prefill_tps > 1.0).then_some(engine.prefill_tps)
+}
+
+/// TTFT 原始值（毫秒）与对应样本数：recent → 网关 1m → 累计。
+fn ttft_source(engine: &EngineSnapshot, model: &str, backend: &str) -> Option<(f64, f64)> {
+    if let Some(ms) = engine.valid_recent_ttft() {
+        return Some((ms, engine.recent_ttft_count));
+    }
+    let gateway_ms = sliding_window::get_ttft_1m_avg(model, backend) * 1000.0;
+    if gateway_ms.is_finite() && gateway_ms > 0.0 {
+        let count = sliding_window::get_ttft_1m_count(model, backend) as f64;
+        return Some((gateway_ms, count));
+    }
+    if engine.avg_ttft_ms.is_finite() && engine.avg_ttft_ms > 0.0 {
+        Some((engine.avg_ttft_ms, engine.ttft_samples))
+    } else {
+        None
+    }
+}
+
+/// queue 基准值：recent（TTL 内）→ 候选近期中位数 → 累计 queue（冷启动兜底）。
+/// 不再把累计 queue 当作永久下限；累计值只在完全没有近期信息时使用。
+fn queue_baseline(engine: &EngineSnapshot, median_recent_queue_ms: f64) -> f64 {
+    engine
+        .valid_recent_queue()
+        .or_else(|| {
+            (median_recent_queue_ms.is_finite() && median_recent_queue_ms > 0.0)
+                .then_some(median_recent_queue_ms)
+        })
+        .unwrap_or_else(|| {
+            if engine.queue_ms.is_finite() {
+                engine.queue_ms.max(0.0)
+            } else {
+                0.0
+            }
+        })
+        .max(0.0)
 }
 
 /// 小样本均值向候选内中位数收缩：3 个样本的 22.9s 不应被当成精确速度。
@@ -1354,6 +1437,7 @@ fn build_snapshot(
     previous_snapshot: Option<EngineSnapshot>,
     rtt_ms: f64,
 ) -> EngineSnapshot {
+    let now = Instant::now();
     let mut snap = EngineSnapshot {
         available: raw.engine,
         proxy: raw.proxy,
@@ -1362,7 +1446,7 @@ fn build_snapshot(
         waiting: raw.waiting.unwrap_or(0.0),
         kv_usage: raw.kv_usage.unwrap_or(0.0).clamp(0.0, 1.0),
         rtt_ms,
-        updated: Some(Instant::now()),
+        updated: Some(now),
         ..EngineSnapshot::default()
     };
     if let (Some(sum), Some(count)) = (raw.ttft_sum, raw.ttft_count) {
@@ -1403,6 +1487,7 @@ fn build_snapshot(
                 if dc > 0.0 {
                     snap.recent_ttft_ms = ((cur_sum - prev_sum).max(0.0) / dc) * 1000.0;
                     snap.recent_ttft_count = dc;
+                    snap.recent_ttft_at = Some(now);
                 }
             }
             if let (Some(cur_sum), Some(prev_sum), Some(cur_count), Some(prev_count)) =
@@ -1411,9 +1496,10 @@ fn build_snapshot(
                 let dc = (cur_count - prev_count).max(0.0);
                 if dc > 0.0 && cur_sum > prev_sum {
                     snap.recent_tps = (dc / (cur_sum - prev_sum)).clamp(1.0, 10_000.0);
+                    snap.recent_itl_samples = dc;
+                    snap.recent_tps_at = Some(now);
                 }
             }
-            snap.recent_at = Some(Instant::now());
             if let (Some(cur_sum), Some(prev_sum), Some(cur_count), Some(prev_count)) = (
                 raw.prefill_sum,
                 prev.prefill_sum,
@@ -1428,6 +1514,8 @@ fn build_snapshot(
                     let uncached = (dp - dh).max(0.0);
                     if uncached > 0.0 {
                         snap.recent_prefill_tps = (uncached / dt).clamp(1.0, 1_000_000.0);
+                        snap.recent_prefill_count = dc;
+                        snap.recent_prefill_at = Some(now);
                     }
                 }
             }
@@ -1441,6 +1529,7 @@ fn build_snapshot(
                 if dc > 0.0 {
                     snap.recent_queue_ms = ((cur_sum - prev_sum).max(0.0) / dc) * 1000.0;
                     snap.recent_queue_count = dc;
+                    snap.recent_queue_at = Some(now);
                 }
             }
             if snap.decode_tps <= 1.0 {
@@ -1453,28 +1542,41 @@ fn build_snapshot(
             {
                 let dq = (queries - prev_queries).max(0.0);
                 let dh = (hits - prev_hits).max(0.0);
-                snap.hit_queries = dq;
-                snap.hit_rate = if dq > 0.0 {
-                    (dh / dq).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                if dq > 0.0 {
+                    snap.hit_queries = dq;
+                    snap.hit_rate = (dh / dq).clamp(0.0, 1.0);
+                    snap.hit_at = Some(now);
+                }
             }
         }
     }
-    if snap.recent_ttft_count <= 0.0 {
-        if let Some(prev_snap) = previous_snapshot {
+    if let Some(prev_snap) = previous_snapshot {
+        // 每个 recent 指标独立 carry：不能因为本轮没有 TTFT 增量就把
+        // 刚算出的 recent_tps / recent_prefill / recent_queue 覆盖掉。
+        if snap.recent_ttft_at.is_none() {
             snap.recent_ttft_ms = prev_snap.recent_ttft_ms;
             snap.recent_ttft_count = prev_snap.recent_ttft_count;
+            snap.recent_ttft_at = prev_snap.recent_ttft_at;
+        }
+        if snap.recent_tps_at.is_none() {
             snap.recent_tps = prev_snap.recent_tps;
+            snap.recent_itl_samples = prev_snap.recent_itl_samples;
+            snap.recent_tps_at = prev_snap.recent_tps_at;
+        }
+        if snap.recent_prefill_at.is_none() {
             snap.recent_prefill_tps = prev_snap.recent_prefill_tps;
-            snap.recent_at = prev_snap.recent_at;
+            snap.recent_prefill_count = prev_snap.recent_prefill_count;
+            snap.recent_prefill_at = prev_snap.recent_prefill_at;
+        }
+        if snap.recent_queue_at.is_none() {
             snap.recent_queue_ms = prev_snap.recent_queue_ms;
             snap.recent_queue_count = prev_snap.recent_queue_count;
-            if snap.hit_queries <= 0.0 {
-                snap.hit_rate = prev_snap.hit_rate;
-                snap.hit_queries = prev_snap.hit_queries;
-            }
+            snap.recent_queue_at = prev_snap.recent_queue_at;
+        }
+        if snap.hit_at.is_none() {
+            snap.hit_rate = prev_snap.hit_rate;
+            snap.hit_queries = prev_snap.hit_queries;
+            snap.hit_at = prev_snap.hit_at;
         }
     }
     snap
@@ -1490,8 +1592,8 @@ fn confidence(engine: Option<EngineSnapshot>, proxy: bool) -> f64 {
     if e.prefix_enabled == Some(false) {
         return 0.05;
     }
-    if e.hit_queries > 0.0 {
-        return if e.hit_rate > 0.01 { 1.0 } else { 0.25 };
+    if let Some(hit_rate) = e.valid_recent_hit_rate() {
+        return if hit_rate > 0.01 { 1.0 } else { 0.25 };
     }
     0.5
 }
@@ -1657,6 +1759,7 @@ mod tests {
     }
 
     fn engine(avg_ttft_ms: f64, decode_tps: f64) -> EngineSnapshot {
+        let now = Instant::now();
         EngineSnapshot {
             available: true,
             avg_ttft_ms,
@@ -1664,10 +1767,12 @@ mod tests {
             decode_tps,
             recent_ttft_ms: avg_ttft_ms,
             recent_ttft_count: 1.0,
+            recent_ttft_at: Some(now),
             recent_tps: decode_tps,
-            recent_at: Some(Instant::now()),
+            recent_itl_samples: 100.0,
+            recent_tps_at: Some(now),
             rtt_ms: 1.0,
-            updated: Some(Instant::now()),
+            updated: Some(now),
             ..EngineSnapshot::default()
         }
     }
@@ -1707,9 +1812,13 @@ mod tests {
         hot.max_concurrency = 10.0;
         hot.running = 9.5;
         hot.recent_queue_ms = 2_000.0;
+        hot.recent_queue_count = 1.0;
+        hot.recent_queue_at = Some(Instant::now());
         let mut idle = engine(500.0, 50.0);
         idle.max_concurrency = 10.0;
         idle.recent_prefill_tps = 8_000.0;
+        idle.recent_prefill_count = 100.0;
+        idle.recent_prefill_at = Some(Instant::now());
         idle.prefill_tps = 8_000.0;
         ENGINE.insert("cw-hot-home".to_string(), hot);
         ENGINE.insert("cw-idle-alt".to_string(), idle);
@@ -1841,7 +1950,7 @@ mod tests {
             decode_tps: 500.0,
             itl_samples: 9_999.0,
             recent_ttft_count: 1.0,
-            recent_at: Some(Instant::now()),
+            recent_ttft_at: Some(Instant::now()),
             rtt_ms: 1.0,
             updated: Some(Instant::now()),
             ..EngineSnapshot::default()
@@ -1860,10 +1969,12 @@ mod tests {
         let snap = EngineSnapshot {
             available: true,
             recent_tps: 120.0,
+            recent_itl_samples: 9_999.0,
+            recent_tps_at: Some(Instant::now()),
             decode_tps: 500.0,
             itl_samples: 9_999.0,
             recent_ttft_count: 1.0,
-            recent_at: Some(Instant::now()),
+            recent_ttft_at: Some(Instant::now()),
             rtt_ms: 1.0,
             updated: Some(Instant::now()),
             ..EngineSnapshot::default()
@@ -1934,10 +2045,12 @@ mod tests {
         let fast = client("cw-prefill-fast", 1);
         let mut slow_engine = engine(5_000.0, 50.0);
         slow_engine.recent_prefill_tps = 1_000.0;
-        slow_engine.recent_at = Some(Instant::now());
+        slow_engine.recent_prefill_count = 100.0;
+        slow_engine.recent_prefill_at = Some(Instant::now());
         let mut fast_engine = engine(5_000.0, 50.0);
         fast_engine.recent_prefill_tps = 10_000.0;
-        fast_engine.recent_at = Some(Instant::now());
+        fast_engine.recent_prefill_count = 100.0;
+        fast_engine.recent_prefill_at = Some(Instant::now());
         ENGINE.insert("cw-prefill-slow".to_string(), slow_engine);
         ENGINE.insert("cw-prefill-fast".to_string(), fast_engine);
         let k = vec![("x".repeat(80), 25_600usize, 0usize)];
@@ -1962,7 +2075,7 @@ mod tests {
                 avg_ttft_ms: 28_000.0,
                 recent_ttft_ms: 28_000.0,
                 recent_ttft_count: 1.0,
-                recent_at: Some(old),
+                recent_ttft_at: Some(old),
                 updated: Some(Instant::now()),
                 ..EngineSnapshot::default()
             },
@@ -1998,9 +2111,13 @@ mod tests {
         let fast = client("cw-fast-net", 1);
         let mut slow_engine = engine(500.0, 50.0);
         slow_engine.recent_prefill_tps = 1_000.0;
+        slow_engine.recent_prefill_count = 100.0;
+        slow_engine.recent_prefill_at = Some(Instant::now());
         slow_engine.prefill_tps = 1_000.0;
         let mut fast_engine = engine(500.0, 50.0);
         fast_engine.recent_prefill_tps = 8_000.0;
+        fast_engine.recent_prefill_count = 100.0;
+        fast_engine.recent_prefill_at = Some(Instant::now());
         fast_engine.prefill_tps = 8_000.0;
         ENGINE.insert("cw-slow-net".to_string(), slow_engine);
         ENGINE.insert("cw-fast-net".to_string(), fast_engine);
@@ -2041,10 +2158,14 @@ mod tests {
         // 冷实例 prefill 更快（12k vs 8k tok/s）：没有缓存价值时它会赢。
         let mut cached_engine = engine(900.0, 50.0);
         cached_engine.recent_prefill_tps = 8_000.0;
+        cached_engine.recent_prefill_count = 200.0;
+        cached_engine.recent_prefill_at = Some(Instant::now());
         cached_engine.ttft_samples = 200.0;
         cached_engine.recent_ttft_count = 200.0;
         let mut cold_engine = engine(850.0, 50.0);
         cold_engine.recent_prefill_tps = 12_000.0;
+        cold_engine.recent_prefill_count = 200.0;
+        cold_engine.recent_prefill_at = Some(Instant::now());
         cold_engine.ttft_samples = 200.0;
         cold_engine.recent_ttft_count = 200.0;
         ENGINE.insert("cw-cached-x".to_string(), cached_engine);
@@ -2080,6 +2201,8 @@ mod tests {
         hot.running = 2.0;
         hot.waiting = 2.0;
         hot.recent_queue_ms = 1_500.0;
+        hot.recent_queue_count = 1.0;
+        hot.recent_queue_at = Some(Instant::now());
         hot.max_concurrency = 8.0;
         let mut idle = engine(600.0, 50.0);
         idle.max_concurrency = 8.0;
@@ -2269,6 +2392,208 @@ vllm:cache_config_info{enable_prefix_caching="True",block_size="16"} 1.0
         let shrunk = shrink(22_900.0, 3.0, 1_000.0, 20.0);
         assert!((shrunk - 3_856.52).abs() < 1.0, "shrunk={shrunk}");
         assert_eq!(shrink(500.0, 0.0, 1_000.0, 20.0), 500.0);
+    }
+
+    #[test]
+    fn itl_delta_updates_recent_tps_without_new_ttft() {
+        let prev_raw = RawMetrics {
+            engine: true,
+            ttft_sum: Some(100.0),
+            ttft_count: Some(100.0),
+            itl_sum: Some(10.0),
+            itl_count: Some(1_000.0),
+            ..RawMetrics::default()
+        };
+        let cur_raw = RawMetrics {
+            engine: true,
+            ttft_sum: Some(100.0),
+            ttft_count: Some(100.0),
+            itl_sum: Some(10.2),
+            itl_count: Some(1_100.0),
+            ..RawMetrics::default()
+        };
+        let prev_ttft_at = Instant::now();
+        let prev_snap = EngineSnapshot {
+            available: true,
+            recent_ttft_ms: 200.0,
+            recent_ttft_count: 10.0,
+            recent_ttft_at: Some(prev_ttft_at),
+            recent_tps: 40.0,
+            recent_itl_samples: 10.0,
+            recent_tps_at: Some(Instant::now()),
+            ..EngineSnapshot::default()
+        };
+        let at = Instant::now() - Duration::from_secs(10);
+        let snap = build_snapshot(&cur_raw, Some(&(prev_raw, at)), Some(prev_snap), 1.0);
+
+        assert!(
+            (snap.recent_tps - 500.0).abs() < 1.0,
+            "new ITL delta must not be overwritten by old recent_tps: {}",
+            snap.recent_tps
+        );
+        assert_eq!(snap.recent_itl_samples, 100.0);
+        assert_eq!(snap.recent_ttft_count, 10.0);
+        assert_eq!(snap.recent_ttft_at, Some(prev_ttft_at));
+    }
+
+    #[test]
+    fn ttft_delta_keeps_previous_recent_tps() {
+        let prev_raw = RawMetrics {
+            engine: true,
+            ttft_sum: Some(100.0),
+            ttft_count: Some(100.0),
+            itl_sum: Some(10.0),
+            itl_count: Some(1_000.0),
+            ..RawMetrics::default()
+        };
+        let cur_raw = RawMetrics {
+            engine: true,
+            ttft_sum: Some(102.0),
+            ttft_count: Some(110.0),
+            itl_sum: Some(10.0),
+            itl_count: Some(1_000.0),
+            ..RawMetrics::default()
+        };
+        let prev_tps_at = Instant::now();
+        let prev_snap = EngineSnapshot {
+            available: true,
+            recent_ttft_ms: 200.0,
+            recent_ttft_count: 10.0,
+            recent_ttft_at: Some(Instant::now()),
+            recent_tps: 500.0,
+            recent_itl_samples: 50.0,
+            recent_tps_at: Some(prev_tps_at),
+            ..EngineSnapshot::default()
+        };
+        let at = Instant::now() - Duration::from_secs(10);
+        let snap = build_snapshot(&cur_raw, Some(&(prev_raw, at)), Some(prev_snap), 1.0);
+
+        assert_eq!(snap.recent_tps, 500.0);
+        assert_eq!(snap.recent_tps_at, Some(prev_tps_at));
+        assert_eq!(snap.recent_ttft_count, 10.0);
+        assert!((snap.recent_ttft_ms - 200.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn recent_tps_shrinks_with_recent_sample_count() {
+        let snap = EngineSnapshot {
+            available: true,
+            recent_tps: 120.0,
+            recent_itl_samples: 3.0,
+            recent_tps_at: Some(Instant::now()),
+            decode_tps: 500.0,
+            itl_samples: 9_999.0,
+            ..EngineSnapshot::default()
+        };
+        // shrink(120, 3, 60, 20) = (360 + 1200) / 23 ≈ 67.83
+        let tps = effective_decode_tps(snap, "tps-shrink-model", "tps-shrink-backend", 60.0);
+        assert!(
+            (tps - 67.83).abs() < 0.2,
+            "recent sample count must drive shrink, got {tps}"
+        );
+    }
+
+    #[test]
+    fn recent_prefill_shrinks_with_recent_sample_count() {
+        let snap = EngineSnapshot {
+            available: true,
+            recent_prefill_tps: 1_000.0,
+            recent_prefill_count: 3.0,
+            recent_prefill_at: Some(Instant::now()),
+            ..EngineSnapshot::default()
+        };
+        // shrink(1000, 3, 200, 20) = (3000 + 4000) / 23 ≈ 304.35
+        let tps = effective_prefill_tps(&snap, 200.0).expect("recent prefill");
+        assert!(
+            (tps - 304.35).abs() < 0.5,
+            "recent prefill sample count must drive shrink, got {tps}"
+        );
+    }
+
+    #[test]
+    fn ttft_source_prefers_gateway_window_over_cumulative() {
+        let model = "ttft-source-model";
+        let backend = "ttft-source-backend";
+        sliding_window::update_ttft_windows(0.5, model, backend);
+        let snap = EngineSnapshot {
+            available: true,
+            avg_ttft_ms: 9_000.0,
+            ttft_samples: 1_000.0,
+            ..EngineSnapshot::default()
+        };
+        let (ms, count) = ttft_source(&snap, model, backend).expect("gateway TTFT fallback");
+        assert!((ms - 500.0).abs() < 0.01, "ms={ms}");
+        assert_eq!(count, 1.0);
+    }
+
+    #[test]
+    fn ttft_source_prefers_recent_over_gateway() {
+        let model = "ttft-source-recent-model";
+        let backend = "ttft-source-recent-backend";
+        sliding_window::update_ttft_windows(0.5, model, backend);
+        let snap = EngineSnapshot {
+            available: true,
+            avg_ttft_ms: 9_000.0,
+            ttft_samples: 1_000.0,
+            recent_ttft_ms: 300.0,
+            recent_ttft_count: 2.0,
+            recent_ttft_at: Some(Instant::now()),
+            ..EngineSnapshot::default()
+        };
+        let (ms, count) = ttft_source(&snap, model, backend).expect("recent TTFT");
+        assert_eq!(ms, 300.0);
+        assert_eq!(count, 2.0);
+    }
+
+    #[test]
+    fn queue_baseline_does_not_use_cumulative_floor() {
+        let fresh = EngineSnapshot {
+            recent_queue_ms: 10.0,
+            recent_queue_count: 1.0,
+            recent_queue_at: Some(Instant::now()),
+            queue_ms: 1_000.0,
+            ..EngineSnapshot::default()
+        };
+        assert_eq!(queue_baseline(&fresh, 0.0), 10.0);
+
+        let stale_at = Instant::now() - Duration::from_secs(RECENT_TTL.as_secs() + 30);
+        let stale = EngineSnapshot {
+            recent_queue_ms: 10.0,
+            recent_queue_count: 1.0,
+            recent_queue_at: Some(stale_at),
+            queue_ms: 1_000.0,
+            ..EngineSnapshot::default()
+        };
+        assert_eq!(queue_baseline(&stale, 50.0), 50.0);
+
+        let cold = EngineSnapshot {
+            queue_ms: 1_000.0,
+            ..EngineSnapshot::default()
+        };
+        assert_eq!(queue_baseline(&cold, 50.0), 50.0);
+        assert_eq!(queue_baseline(&cold, 0.0), 1_000.0);
+    }
+
+    #[test]
+    fn confidence_ignores_stale_hit_rate() {
+        let stale_at = Instant::now() - Duration::from_secs(RECENT_TTL.as_secs() + 30);
+        let stale = EngineSnapshot {
+            prefix_enabled: Some(true),
+            hit_rate: 0.9,
+            hit_queries: 100.0,
+            hit_at: Some(stale_at),
+            ..EngineSnapshot::default()
+        };
+        assert_eq!(confidence(Some(stale), false), 0.5);
+
+        let fresh = EngineSnapshot {
+            prefix_enabled: Some(true),
+            hit_rate: 0.9,
+            hit_queries: 100.0,
+            hit_at: Some(Instant::now()),
+            ..EngineSnapshot::default()
+        };
+        assert_eq!(confidence(Some(fresh), false), 1.0);
     }
 
     #[test]
