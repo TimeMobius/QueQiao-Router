@@ -127,8 +127,16 @@ export function enrichModels(models){
     m.chatRequests = Math.round(t.chat);
     m.otherRequests = Math.round(t.other);
     m.dialogue = t.chat > 0;          // 至少处理过一次对话请求
-    // 60s 无请求、也无并发 → 空闲，不应因为“TPS 效率”拿分而排在前面
-    if((m.rpm||0) <= 0 && ((m.active||0) <= 0)){
+    // 全部后端熔断/探测中：保持故障状态，不能因为 60s 无流量而强制改成空闲。
+    const allBroken = m.backends.length > 0 && broken === m.backends.length;
+    if (allBroken) {
+      m.busy = 100;
+      m.level = 'fault';
+      m.levelCn = '熔断';
+      m.status = 'jam';
+      if (!m.reason) m.reason = '全部后端熔断或探测中';
+    } else if((m.rpm||0) <= 0 && ((m.active||0) <= 0)){
+      // 60s 无请求、也无并发 → 空闲，不应因为“TPS 效率”拿分而排在前面
       m.busy = 0; m.level='idle'; m.levelCn='空闲';
     }
     // 稳定排序：份额降序、同名并列按名字，避免每轮顺序抖动导致列表/图例跳动

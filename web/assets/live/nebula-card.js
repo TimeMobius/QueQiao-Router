@@ -233,7 +233,8 @@ import { loadCircuit, enrichModels } from './live-circuits.js';
       const top = all.slice(0, 4);
       const rest = all.length - top.length;
       list.innerHTML = top.map(m => {
-        const [c, cn] = LEVEL[m.level] || LEVEL.normal;
+        const [c, defaultCn] = LEVEL[m.level] || LEVEL.normal;
+        const cn = m.levelCn || defaultCn;
         const succ = ((m.successRate ?? 1) * 100).toFixed(1);
         return `<div class="ov-row">
           <div class="ov-l1"><i style="width:8px;height:8px;border-radius:50%;background:${c};display:inline-block"></i>

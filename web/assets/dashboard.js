@@ -168,7 +168,7 @@
                     <tr class="backend-row">
                         <td>
                             <span class="backend-label">${backend.backend}</span>
-                            <span class="backend-meta">后端独立统计</span>
+                            <span class="backend-meta">${backend.healthy === false ? '后端独立统计 · 熔断/探测中（不计入模型合计）' : '后端独立统计'}</span>
                         </td>
                         <td><strong>${formatCount(backend.total)}</strong></td>
                         <td>${formatCount(backend.active)}</td>
@@ -228,8 +228,10 @@
         }
 
         function calculateWeightedModelPerformance(backends, metric) {
+            // 熔断/半开的后端不参与模型级加权；它们只在后端明细里保留。
+            const usableBackends = backends.filter(backend => backend.healthy !== false);
             const weightedAverage = weightKey => {
-                const weightedBackends = backends.filter(backend =>
+                const weightedBackends = usableBackends.filter(backend =>
                     Number.isFinite(backend[metric]) &&
                     Number.isFinite(backend[weightKey]) &&
                     backend[weightKey] > 0
@@ -250,7 +252,7 @@
             const totalWeighted = weightedAverage('total');
             if (totalWeighted !== null) return totalWeighted;
 
-            const positiveMetrics = backends
+            const positiveMetrics = usableBackends
                 .map(backend => backend[metric])
                 .filter(value => Number.isFinite(value) && value > 0);
             return positiveMetrics.length > 0
@@ -264,7 +266,7 @@
                 activeRequests: {},      // 按 model 累加
                 totalRequests: {},       // 按 model 累加 success/failed
                 errors: {},              // 按 model 累加
-                successRate: {},         // 按 model 计算
+                successRate: {},         // 按 model 计算（优先健康后端）
                 latency: {},             // 按 backend performance 加权平均
                 tokens: {},              // 按 model 累加
                 tps: {},                 // 按 backend performance 加权平均
@@ -273,10 +275,31 @@
                 histograms: {}           // { metricName: { model: { buckets: {}, sum: 0, count: 0 } } }
             };
 
+            // 熔断健康度：1 可接流量（closed/disabled），0 冷却中或半开。
+            // 模型级加权/成功率只统计健康后端；健康指标缺失时按健康处理。
+            const healthByPair = new Map();
+            const healthByBackend = new Map();
+            (metrics.gpt_api_model_backend_health || []).forEach(m => {
+                const model = m.labels.model || 'unknown';
+                const backend = m.labels.backend || 'unknown';
+                healthByPair.set(model + '\u0001' + backend, m.value >= 0.5);
+            });
+            (metrics.gpt_api_backend_health || []).forEach(m => {
+                const backend = m.labels.backend || 'unknown';
+                healthByBackend.set(backend, m.value >= 0.5);
+            });
+            const isBackendHealthy = (model, backend) => {
+                const pairKey = model + '\u0001' + backend;
+                if (healthByPair.has(pairKey)) return healthByPair.get(pairKey);
+                if (healthByBackend.has(backend)) return healthByBackend.get(backend);
+                return true;
+            };
+
             function getBackendStats(model, backend) {
                 if (!data.backendStats[model]) data.backendStats[model] = {};
                 if (!data.backendStats[model][backend]) {
                     data.backendStats[model][backend] = {
+                        healthy: isBackendHealthy(model, backend),
                         active: 0,
                         success: 0,
                         failed: 0,
@@ -398,10 +421,12 @@
                 });
             }
 
-            // Success rate (1m) - 按 model 累加后计算
+            // Success rate (1m) - 只统计健康后端，避免熔断实例的失败继续拉低模型
             if (metrics.gpt_api_success_rate_1m) {
                 metrics.gpt_api_success_rate_1m.forEach(m => {
-                    const model = m.labels.model;
+                    const model = m.labels.model || 'unknown';
+                    const backend = m.labels.backend || 'unknown';
+                    if (!isBackendHealthy(model, backend)) return;
                     if (!data.successRate[model]) data.successRate[model] = { total: 0, count: 0 };
                     data.successRate[model].total += m.value * 100;
                     data.successRate[model].count += 1;
@@ -412,12 +437,25 @@
                 });
             }
 
-            // 如果 totalRequests 有数据，覆盖 successRate（更准确）
+            // 如果 totalRequests 有数据，覆盖 successRate（更准确）。
+            // 只累计健康后端；全部后端都不可用时保留原有累计口径。
             Object.keys(data.totalRequests).forEach(model => {
                 const req = data.totalRequests[model];
-                const total = req.success + req.failed;
+                const entries = Object.entries(data.backendStats[model] || {});
+                const healthyEntries = entries.filter(([backend]) => isBackendHealthy(model, backend));
+                let success = 0;
+                let total = 0;
+                healthyEntries.forEach(([, stats]) => {
+                    success += stats.success;
+                    total += stats.success + stats.failed;
+                });
                 if (total > 0) {
-                    data.successRate[model] = (req.success / total) * 100;
+                    data.successRate[model] = (success / total) * 100;
+                } else if (healthyEntries.length === 0) {
+                    const allTotal = req.success + req.failed;
+                    if (allTotal > 0) {
+                        data.successRate[model] = (req.success / allTotal) * 100;
+                    }
                 }
             });
 
@@ -467,7 +505,9 @@
             }
 
             Object.entries(data.backendStats).forEach(([model, backendStats]) => {
-                const backends = Object.values(backendStats).map(stats => ({
+                const backends = Object.entries(backendStats).map(([backend, stats]) => ({
+                    backend,
+                    healthy: isBackendHealthy(model, backend),
                     active: stats.active,
                     total: stats.success + stats.failed,
                     latency: stats.latencyCount > 0 ? stats.latencySum / stats.latencyCount : 0,
@@ -1201,6 +1241,7 @@
                     const backendTotal = stats.success + stats.failed;
                     return {
                         backend,
+                        healthy: stats.healthy,
                         active: stats.active,
                         total: backendTotal,
                         successRate: backendTotal > 0 ? stats.success / backendTotal * 100 : 0,
@@ -1218,12 +1259,15 @@
                     tps: data.tps[model] || 0
                 }];
 
+                const modelTotal = success + failed;
                 return {
                     model,
-                    total: success + failed,
+                    total: modelTotal,
                     active: data.activeRequests[model] || 0,
                     backendCount: backends.length,
-                    successRate: success + failed > 0 ? success / (success + failed) * 100 : (data.successRate[model] || 0),
+                    successRate: Number.isFinite(data.successRate[model])
+                        ? data.successRate[model]
+                        : (modelTotal > 0 ? success / modelTotal * 100 : 0),
                     latency: data.latency[model] || 0,
                     ttft: data.ttft[model] || 0,
                     tps: data.tps[model] || 0,

@@ -7,7 +7,7 @@
 
 use once_cell::sync::Lazy;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
@@ -125,6 +125,7 @@ enum Fam {
     Tps,
     TtftBucket,
     LatBucket,
+    Health,
 }
 
 struct Sample {
@@ -201,6 +202,26 @@ fn flatten() -> (HashMap<String, f64>, HashMap<String, f64>) {
                         .entry(key(Fam::Tps, model, backend, "", 0.0))
                         .or_insert(v);
                 }
+                // 熔断健康度：1 可接流量（closed/disabled），0 冷却中或半开。
+                // 模型级状态只统计可接流量的后端，避免熔断实例的旧 TPS/TTFT
+                // 或错误率继续污染整个模型的面板数值。
+                "gpt_api_model_backend_health" => {
+                    if !model.is_empty() && !backend.is_empty() {
+                        values.insert(
+                            key(Fam::Health, model, backend, "", 0.0),
+                            m.get_gauge().get_value(),
+                        );
+                    }
+                }
+                // keyword 冷启动等场景下模型维度可能还没出现，用后端兜底。
+                "gpt_api_backend_health" => {
+                    if !backend.is_empty() {
+                        values.insert(
+                            key(Fam::Health, "", backend, "", 0.0),
+                            m.get_gauge().get_value(),
+                        );
+                    }
+                }
                 // 注意：prometheus::gather() 里的家族名**不带** `_bucket` 后缀，
                 // 且 `le` 不在标签里，而在每个 bucket 的 upper_bound 上。
                 "gpt_api_ttft_seconds" => {
@@ -264,14 +285,18 @@ fn pct_buckets(
     newest: &HashMap<String, f64>,
     fam: Fam,
     model: &str,
+    only_backends: Option<&HashSet<String>>,
 ) -> Vec<(f64, f64)> {
     let mut acc: HashMap<u64, (f64, f64)> = HashMap::new();
     for (k, v) in newest {
         if !k.starts_with(&format!("{:?}\u{1}", fam)) {
             continue;
         }
-        let (m, _backend, _extra, _s, le) = split_key(k);
+        let (m, backend, _extra, _s, le) = split_key(k);
         if m != model {
+            continue;
+        }
+        if only_backends.is_some_and(|allowed| !allowed.contains(&backend)) {
             continue;
         }
         let base = oldest.get(k).copied().unwrap_or(0.0);
@@ -355,6 +380,29 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
     let mut per: HashMap<String, Acc> = HashMap::new();
     let mut models: Vec<String> = Vec::new();
 
+    // 模型级健康度优先用 (model, backend)，缺失时回退到 backend-only。
+    // 完全缺失健康指标（旧版本或采集竞态）时按健康处理，避免误伤。
+    let mut pair_health: HashMap<String, bool> = HashMap::new();
+    let mut backend_health: HashMap<String, bool> = HashMap::new();
+    for (k, v) in &newest.values {
+        if k.split('\u{1}').next() != Some("Health") {
+            continue;
+        }
+        let (model, backend, _extra, _s, _le) = split_key(k);
+        if model.is_empty() {
+            backend_health.insert(backend, *v >= 0.5);
+        } else {
+            pair_health.insert(format!("{model}\u{1}{backend}"), *v >= 0.5);
+        }
+    }
+    let backend_is_healthy = |model: &str, backend: &str| -> bool {
+        pair_health
+            .get(&format!("{model}\u{1}{backend}"))
+            .copied()
+            .or_else(|| backend_health.get(backend).copied())
+            .unwrap_or(true)
+    };
+
     for (k, v) in &newest.values {
         let (model, backend, extra, _s, _le) = split_key(k);
         if model.is_empty() || model == "-" || model == "unknown" {
@@ -399,6 +447,7 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
     let mut model_rows = Vec::new();
     for model in &models {
         let mut total_req = 0.0;
+        let mut all_req = 0.0;
         let mut active = 0.0;
         let mut http_err = 0.0;
         let mut int_err = 0.0;
@@ -406,6 +455,7 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
         let mut max_tps: f64 = 0.0;
         let mut backends: Vec<serde_json::Value> = Vec::new();
         let mut shares: HashMap<String, f64> = HashMap::new();
+        let mut healthy_backends: HashSet<String> = HashSet::new();
         for (k, acc) in &per {
             // per 的 key 是 "model\u{1}backend"（没有 family 前缀）
             let mut it = k.split('\u{1}');
@@ -414,12 +464,16 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
             if m != model || backend.is_empty() || backend == "-" || backend == "unknown" {
                 continue;
             }
-            total_req += acc.req;
-            active += acc.active;
-            http_err += acc.http_err;
-            int_err += acc.int_err;
-            out_tok += acc.tokens_out;
-            max_tps = max_tps.max(acc.tps);
+            all_req += acc.req;
+            if backend_is_healthy(model, backend) {
+                healthy_backends.insert(backend.to_string());
+                total_req += acc.req;
+                active += acc.active;
+                http_err += acc.http_err;
+                int_err += acc.int_err;
+                out_tok += acc.tokens_out;
+                max_tps = max_tps.max(acc.tps);
+            }
             shares.insert(backend.to_string(), acc.req);
             backends.push(serde_json::json!({
                 "name": backend,
@@ -435,8 +489,8 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
         }
         for b in backends.iter_mut() {
             let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let share = if total_req > 0.0 {
-                shares.get(name).copied().unwrap_or(0.0) / total_req
+            let share = if all_req > 0.0 {
+                shares.get(name).copied().unwrap_or(0.0) / all_req
             } else {
                 0.0
             };
@@ -503,7 +557,13 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
             let sb = b.get("share").and_then(|v| v.as_f64()).unwrap_or(0.0);
             sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let ttft_b = pct_buckets(&pct_old.values, &newest.values, Fam::TtftBucket, model);
+        let ttft_b = pct_buckets(
+            &pct_old.values,
+            &newest.values,
+            Fam::TtftBucket,
+            model,
+            Some(&healthy_backends),
+        );
         let p50 = quantile(&ttft_b, 0.5);
         let p95 = quantile(&ttft_b, 0.95);
         let http_rate = if total_req > 0.0 {
@@ -518,7 +578,9 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
         };
         let success = 1.0 - http_rate;
 
-        let nb = backends.len().max(1) as f64;
+        let healthy_count = healthy_backends.len();
+        let all_broken = healthy_count == 0;
+        let nb = healthy_count.max(1) as f64;
         let cap_ref = (active).max(nb * 4.0).max(1.0);
         let load = (active / cap_ref).min(1.0);
         let ttft_score = p95
@@ -526,8 +588,15 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
             .unwrap_or(0.0);
         let speed = (1.0 - (max_tps / 120.0)).clamp(0.0, 1.0);
         let busy = 100.0 * (0.35 * load + 0.25 * ttft_score + 0.20 * speed + 0.20 * 0.0);
-        let (level, level_cn) = level_of(busy);
-        let reason = if http_rate > 0.10 || err_rate > 0.10 {
+        let (busy, level, level_cn) = if all_broken {
+            (100.0, "fault", "熔断")
+        } else {
+            let (level, level_cn) = level_of(busy);
+            (busy, level, level_cn)
+        };
+        let reason = if all_broken {
+            "全部后端熔断或探测中".to_string()
+        } else if http_rate > 0.10 || err_rate > 0.10 {
             format!(
                 "错误率 {:.1}%（用户可见 {:.1}%）",
                 err_rate * 100.0,
@@ -543,9 +612,7 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
         } else {
             String::new()
         };
-        let status = if http_rate > 0.10 || err_rate > 0.10 {
-            "jam"
-        } else if busy >= 75.0 {
+        let status = if all_broken || http_rate > 0.10 || err_rate > 0.10 || busy >= 75.0 {
             "jam"
         } else if busy >= 50.0 {
             "warn"
@@ -563,7 +630,11 @@ fn build_snapshot(samples: &VecDeque<Sample>) -> serde_json::Value {
             "ttftP95": p95.map(|v| (v * 100.0).round() / 100.0),
             "decode": (max_tps * 10.0).round() / 10.0,
             "outTok": out_tok.round() * 60.0 / dt,
-            "successRate": ((success * 10000.0).round() / 10000.0),
+            "successRate": if all_broken {
+                0.0
+            } else {
+                (success * 10000.0).round() / 10000.0
+            },
             "errRate": ((err_rate * 10000.0).round() / 10000.0),
             "status": status,
             "level": level,
@@ -701,5 +772,96 @@ mod tests {
             "b",
             StartTag::from_endpoint(Some("chat/completions"), 0),
         );
+    }
+
+    fn sample_at(ts: i64, entries: Vec<(String, f64)>) -> Sample {
+        Sample {
+            ts,
+            values: entries.into_iter().collect(),
+            caps: HashMap::new(),
+        }
+    }
+
+    fn model_row<'a>(snap: &'a serde_json::Value, model: &str) -> &'a serde_json::Value {
+        snap["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .find(|row| row["id"] == model)
+            .expect("model row")
+    }
+
+    /// 熔断后端仍出现在 backends 明细里，但它的 TPS、TTFT、错误率与并发
+    /// 都不能进入模型级的加权计算。
+    #[test]
+    fn model_aggregation_ignores_circuit_open_backends() {
+        let model = "live-health-model";
+        let healthy = "healthy-backend";
+        let broken = "broken-backend";
+        let newest = sample_at(
+            60_000,
+            vec![
+                (key(Fam::Requests, model, healthy, "200", 0.0), 5.0),
+                (key(Fam::Requests, model, broken, "200", 0.0), 10.0),
+                (key(Fam::Requests, model, broken, "500", 0.0), 10.0),
+                (key(Fam::Active, model, healthy, "", 0.0), 2.0),
+                (key(Fam::Active, model, broken, "", 0.0), 9.0),
+                (key(Fam::Tps, model, healthy, "", 0.0), 40.0),
+                (key(Fam::Tps, model, broken, "", 0.0), 200.0),
+                (key(Fam::Tokens, model, healthy, "completion", 0.0), 100.0),
+                (key(Fam::Tokens, model, broken, "completion", 0.0), 1000.0),
+                (key(Fam::TtftBucket, model, healthy, "", 1.0), 30.0),
+                (key(Fam::TtftBucket, model, broken, "", 5.0), 1000.0),
+                (key(Fam::Health, model, healthy, "", 0.0), 1.0),
+                // 模型维度缺失时回退到 backend-only 健康视图。
+                (key(Fam::Health, "", broken, "", 0.0), 0.0),
+            ],
+        );
+        let samples = VecDeque::from([sample_at(0, Vec::new()), newest]);
+        let snap = build_snapshot(&samples);
+        let row = model_row(&snap, model);
+
+        assert_eq!(row["decode"], 40.0, "熔断实例的旧 TPS 不应抬高模型 TPS");
+        assert_eq!(row["active"], 2);
+        assert!((row["rpm"].as_f64().unwrap() - 5.0).abs() < 0.01);
+        assert_eq!(row["successRate"], 1.0, "熔断实例的错误不应拉低模型成功率");
+        assert!((row["outTok"].as_f64().unwrap() - 100.0).abs() < 0.01);
+        let p95 = row["ttftP95"].as_f64().expect("healthy ttft p95");
+        assert!(p95 <= 1.01, "熔断实例的 TTFT 不应参与模型分位，got {p95}");
+        assert_eq!(row["status"], "ok");
+
+        let backends = row["backends"].as_array().unwrap();
+        assert_eq!(backends.len(), 2);
+        let broken_row = backends.iter().find(|b| b["name"] == broken).unwrap();
+        assert_eq!(broken_row["req"], 20.0);
+        assert_eq!(broken_row["decode"], 200.0);
+    }
+
+    /// 全部后端都熔断时不应伪装成空闲/健康模型。
+    #[test]
+    fn model_with_all_backends_open_is_reported_as_fault() {
+        let model = "live-all-open-model";
+        let backend = "only-backend";
+        let newest = sample_at(
+            60_000,
+            vec![
+                (key(Fam::Requests, model, backend, "500", 0.0), 3.0),
+                (key(Fam::Active, model, backend, "", 0.0), 1.0),
+                (key(Fam::Tps, model, backend, "", 0.0), 80.0),
+                (key(Fam::Health, model, backend, "", 0.0), 0.0),
+            ],
+        );
+        let samples = VecDeque::from([sample_at(0, Vec::new()), newest]);
+        let snap = build_snapshot(&samples);
+        let row = model_row(&snap, model);
+
+        assert_eq!(row["status"], "jam");
+        assert_eq!(row["level"], "fault");
+        assert_eq!(row["busy"], 100.0);
+        assert_eq!(row["decode"], 0.0);
+        assert_eq!(row["active"], 0);
+        assert_eq!(row["successRate"], 0.0);
+        assert_eq!(row["reason"], "全部后端熔断或探测中");
+        assert_eq!(row["backends"].as_array().unwrap().len(), 1);
     }
 }
