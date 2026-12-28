@@ -501,6 +501,7 @@ mod tests {
     use super::{archive_stem_for_path, parse_archive_stem, ArchiveRegistry};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
     use std::path::Path;
+    #[cfg(unix)]
     use std::process::Command;
     use std::str::FromStr;
 
@@ -723,11 +724,24 @@ mod tests {
         assert!(!registry.failed.lock().await.contains("record_202603"));
 
         transaction.rollback().await.unwrap();
+        #[cfg(windows)]
+        {
+            // SQLite keeps a non-delete-sharing file handle even after
+            // rollback. The archive must stay retryable until it closes.
+            let before = std::fs::read(&archive).unwrap();
+            registry.ensure_scanned().await;
+            assert_eq!(registry.skipped_count().await, 1);
+            assert!(!registry.failed.lock().await.contains("record_202603"));
+            assert_eq!(std::fs::read(&archive).unwrap(), before);
+            assert!(!dir.join("record_202603.db.bak").exists());
+            pool.close().await;
+        }
         registry.ensure_scanned().await;
 
         assert_eq!(registry.skipped_count().await, 0);
         assert!(registry.get("record_202603").await.is_some());
 
+        #[cfg(not(windows))]
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

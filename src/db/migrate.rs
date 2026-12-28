@@ -5,8 +5,8 @@
 //!        [--batch 200] [--resume] [--verify-only]
 //!
 //! The copy runner reads its source without modifying it. Automatic startup
-//! first normalizes the legacy journal and holds a SQLite write reservation
-//! through snapshot creation and cutover. Ids and payload associations survive.
+//! first normalizes the journal, then protects snapshot and cutover with a
+//! SQLite write reservation or a Windows file handle denying writers. Ids and payload associations survive.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 use crate::db::engine::{DbError, Value};
 use crate::db::store::AuditStore;
+#[cfg(not(windows))]
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::Row;
+#[cfg(not(windows))]
 use sqlx::Sqlite;
 use tokio::time::sleep;
 
@@ -58,11 +60,13 @@ const LOCK_RETRY: Duration = Duration::from_millis(50);
 const STAGE_SUFFIX: &str = ".v8-stage";
 const TARGET_SUFFIX: &str = ".v8-target";
 
+#[cfg(not(windows))]
 struct SnapshotLock {
     pool: sqlx::SqlitePool,
     connection: PoolConnection<Sqlite>,
 }
 
+#[cfg(not(windows))]
 impl SnapshotLock {
     async fn close(self) {
         drop(self.connection);
@@ -454,7 +458,10 @@ pub(crate) async fn migrate_path_to_v8(path: &Path) -> Result<(), DbError> {
         remove_artifact(&stage)
     }
     .await;
+    #[cfg(not(windows))]
     source_lock.close().await;
+    #[cfg(windows)]
+    drop(source_lock);
     if result.is_ok() {
         remove_sidecars(path)?;
     }
@@ -492,6 +499,9 @@ async fn acquire_lock(path: &Path) -> Result<File, DbError> {
     }
 }
 
+#[cfg(windows)]
+type SnapshotLock = File;
+
 async fn snapshot_source(
     source: &Path,
     stage: &Path,
@@ -517,15 +527,63 @@ async fn snapshot_source(
         .execute(&mut *connection)
         .await
         .map_err(crate::db::map_sqlx_error)?;
-    let mut snapshot_connection = pool.acquire().await.map_err(crate::db::map_sqlx_error)?;
-    create_empty_artifact(stage, &permissions)?;
-    let escaped = stage.to_string_lossy().replace('\'', "''");
-    sqlx::query(&format!("VACUUM INTO '{escaped}'"))
-        .execute(&mut *snapshot_connection)
-        .await
-        .map_err(crate::db::map_sqlx_error)?;
-    drop(snapshot_connection);
-    Ok(SnapshotLock { pool, connection })
+    #[cfg(windows)]
+    {
+        // SQLite opens without FILE_SHARE_DELETE. Release its handles before
+        // taking the snapshot, never between the snapshot and the cutover.
+        connection
+            .close()
+            .await
+            .map_err(crate::db::map_sqlx_error)?;
+        pool.close().await;
+        windows_snapshot(source, stage, &permissions)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut snapshot_connection = pool.acquire().await.map_err(crate::db::map_sqlx_error)?;
+        create_empty_artifact(stage, &permissions)?;
+        let escaped = stage.to_string_lossy().replace('\'', "''");
+        sqlx::query(&format!("VACUUM INTO '{escaped}'"))
+            .execute(&mut *snapshot_connection)
+            .await
+            .map_err(crate::db::map_sqlx_error)?;
+        drop(snapshot_connection);
+        Ok(SnapshotLock { pool, connection })
+    }
+}
+
+#[cfg(windows)]
+fn windows_snapshot(
+    source: &Path,
+    stage: &Path,
+    permissions: &fs::Permissions,
+) -> Result<File, DbError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+    // Refuse a competing writer, including a connection opened during handoff.
+    let mut guard = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(source)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(32) {
+                DbError::Driver(turso::Error::Busy(format!("source still open: {e}")))
+            } else {
+                DbError::Shape(format!("cannot protect migration source: {e}"))
+            }
+        })?;
+    // A writer may have committed or left a hot journal before we got the
+    // handle. Copy only the guarded, drained database, not an earlier view.
+    check_source_sidecars(source)?;
+    create_empty_artifact(stage, permissions)?;
+    let mut dest = OpenOptions::new()
+        .write(true)
+        .open(stage)
+        .map_err(|e| DbError::Shape(format!("cannot open staging file: {e}")))?;
+    std::io::copy(&mut guard, &mut dest)
+        .map_err(|e| DbError::Shape(format!("cannot snapshot source: {e}")))?;
+    Ok(guard)
 }
 
 async fn migrate_staged_legacy(stage: &Path) -> Result<(), DbError> {
@@ -600,22 +658,12 @@ pub(crate) fn remove_sidecars(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
-fn replace_active(
-    active: &Path,
-    target: &Path,
-    permissions: std::fs::Permissions,
-) -> Result<(), DbError> {
-    prepare_target_for_cutover(target)?;
-    fs::set_permissions(target, permissions).map_err(|error| {
-        DbError::Shape(format!("cannot preserve database permissions: {error}"))
-    })?;
-    File::open(target)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| DbError::Shape(format!("cannot sync staged database: {error}")))?;
-
+fn check_source_sidecars(active: &Path) -> Result<(), DbError> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = artifact_path(active, suffix);
-        if sidecar.exists()
+        if sidecar
+            .try_exists()
+            .map_err(|e| DbError::Shape(format!("cannot check database sidecar: {e}")))?
             && fs::metadata(&sidecar)
                 .map_err(|error| {
                     DbError::Shape(format!("cannot inspect database sidecar: {error}"))
@@ -629,6 +677,28 @@ fn replace_active(
             )));
         }
     }
+
+    Ok(())
+}
+
+fn replace_active(
+    active: &Path,
+    target: &Path,
+    permissions: std::fs::Permissions,
+) -> Result<(), DbError> {
+    prepare_target_for_cutover(target)?;
+    fs::set_permissions(target, permissions).map_err(|error| {
+        DbError::Shape(format!("cannot preserve database permissions: {error}"))
+    })?;
+    // FlushFileBuffers requires a writable handle on Windows.
+    OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(target)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| DbError::Shape(format!("cannot sync staged database: {error}")))?;
+
+    check_source_sidecars(active)?;
 
     let backup = crate::db::unique_backup_path(active);
     fs::hard_link(active, &backup)
@@ -654,17 +724,87 @@ fn replace_active(
         }
     }
 
-    if let Err(error) = fs::rename(target, active) {
+    #[cfg(windows)]
+    let installed = install_target(target, active);
+    #[cfg(not(windows))]
+    let installed = fs::rename(target, active);
+    if let Err(error) = &installed {
         for (sidecar, backup_sidecar) in moved_sidecars.iter().rev() {
             if let Err(restore_error) = fs::rename(backup_sidecar, sidecar) {
                 tracing::error!(%restore_error, "database sidecar rollback failed");
             }
         }
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(32) {
+            return Err(DbError::Driver(turso::Error::Busy(format!(
+                "database still in use at cutover: {error}"
+            ))));
+        }
         return Err(DbError::Shape(format!(
             "cannot atomically replace active database: {error}"
         )));
     }
-    sync_parent(active)
+    #[cfg(windows)]
+    installed
+        .and_then(|file| file.sync_all())
+        .map_err(|e| DbError::Shape(format!("database replaced but flush failed: {e}")))?;
+    #[cfg(not(windows))]
+    sync_parent(active)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_target(target: &Path, active: &Path) -> std::io::Result<File> {
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfoEx, SetFileInformationByHandle, DELETE, FILE_FLAG_WRITE_THROUGH,
+        FILE_RENAME_INFO,
+    };
+
+    // Keep the original open with FILE_SHARE_DELETE until the namespace
+    // change completes. Ordinary MoveFileEx cannot replace an open file.
+    const REPLACE_IF_EXISTS: u32 = 1;
+    const POSIX_SEMANTICS: u32 = 2;
+    let file = OpenOptions::new()
+        .access_mode(DELETE | windows_sys::Win32::Foundation::GENERIC_WRITE)
+        .custom_flags(FILE_FLAG_WRITE_THROUGH)
+        .open(target)?;
+    let name: Vec<u16> = std::path::absolute(active)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    if name.is_empty() || name.len() > 32767 || name.contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let bytes = name.len() * size_of::<u16>();
+    let size = size_of::<FILE_RENAME_INFO>() + bytes;
+    // The Windows header has a flexible UTF-16 tail. Allocate in aligned
+    // header units and leave the root handle and trailing padding zeroed.
+    let mut storage =
+        vec![FILE_RENAME_INFO::default(); size.div_ceil(size_of::<FILE_RENAME_INFO>())];
+    storage[0].Anonymous.Flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
+    storage[0].FileNameLength = bytes as u32;
+    let buffer = storage.as_mut_ptr().cast::<u8>();
+    // SAFETY: the tail starts inside the header and fits the allocation.
+    // The handle and buffer stay valid for the synchronous call.
+    let ok = unsafe {
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr().cast::<u8>(),
+            buffer.add(offset_of!(FILE_RENAME_INFO, FileName)),
+            bytes,
+        );
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfoEx,
+            buffer.cast(),
+            size as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 fn prepare_target_for_cutover(target: &Path) -> Result<(), DbError> {
@@ -690,6 +830,7 @@ fn prepare_target_for_cutover(target: &Path) -> Result<(), DbError> {
     remove_sidecars(target)
 }
 
+#[cfg(not(windows))]
 fn sync_parent(path: &Path) -> Result<(), DbError> {
     let directory = path
         .parent()
