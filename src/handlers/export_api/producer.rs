@@ -235,9 +235,10 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
             };
             let ids: Vec<i64> = indexed_ids.iter().map(|(_, id)| *id).collect();
             match load_raw_payloads_from(store, &ids).await {
-                Ok(payloads) => {
+                Ok(mut payloads) => {
+                    // (shard, id) 在列表页唯一；移动正文，不复制大 BLOB。
                     for (index, id) in indexed_ids {
-                        let fetched = match payloads.get(&id).cloned() {
+                        let fetched = match payloads.remove(&id) {
                             Some(raw) => Fetched::Rec(Box::new(FetchedRecord {
                                 meta: items[index].clone(),
                                 raw,

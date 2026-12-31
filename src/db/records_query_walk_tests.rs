@@ -86,6 +86,47 @@ async fn walk_all(
     out
 }
 
+#[tokio::test]
+#[ignore = "isolated export pagination benchmark"]
+async fn export_cursor_deep_page_benchmark() {
+    let path = temp_db_path("cursor_bench");
+    let store = make_db(&path).await;
+    store.execute("WITH RECURSIVE n(k) AS (VALUES(1) UNION ALL SELECT k+1 FROM n WHERE k < 60000) INSERT INTO records (id, TimeMs, Type, Model) SELECT k, k, 'chat.completions', 'test-model' FROM n", vec![]).await.unwrap();
+    let base = ListParams {
+        from: Some(100),
+        to: Some(60000),
+        model: Some("test-model".into()),
+        limit: Some(25),
+        ..Default::default()
+    };
+    let (filters, binds) = build_filters(&base);
+    let old_sql = format!("SELECT {LIST_COLS} FROM records{filters} AND ((TimeMs, id) < (?, ?) OR ((TimeMs, id) = (?, ?) AND ? = 1)) ORDER BY TimeMs DESC, id DESC LIMIT ?");
+    let mut old_items = Vec::new();
+    let mut new_items = Vec::new();
+    for optimized in [false, true] {
+        let start = std::time::Instant::now();
+        for time in (2000..2500).step_by(25) {
+            if optimized {
+                let mut params = base.clone();
+                params.cursor = Some(format_cursor(time, time, Some(ACTIVE_SHARD)));
+                let (items, _, _, _) = query_records_multi_opts(&store, &[], &params, false)
+                    .await
+                    .unwrap();
+                new_items.extend(items.iter().map(|item| item["id"].as_i64().unwrap()));
+            } else {
+                let mut args = binds.clone();
+                args.extend([time, time, time, time, 0, 26].map(Value::Integer));
+                let rows = store.query(&old_sql, args).await.unwrap();
+                old_items.extend(rows.iter().take(25).map(|row| int(row, "id").unwrap()));
+            }
+        }
+        eprintln!("cursor optimized={optimized}: {:?}", start.elapsed());
+    }
+    assert_eq!(old_items, new_items);
+    drop(store);
+    let _ = std::fs::remove_file(path);
+}
+
 fn shard(id: &str, store: &Arc<AuditStore>) -> ShardInput {
     ShardInput {
         id: id.to_string(),

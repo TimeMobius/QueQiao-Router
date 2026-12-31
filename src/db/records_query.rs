@@ -492,23 +492,16 @@ async fn query_shard(
     let mut data_where = where_sql.to_string();
     let mut data_binds: Vec<Value> = binds.to_vec();
     if let Some(c) = cursor {
-        match c.shard.as_deref() {
-            Some(cursor_shard) => {
-                let shard_less = i64::from(shard_id < cursor_shard);
-                data_where
-                    .push_str(" AND ((TimeMs, id) < (?, ?) OR ((TimeMs, id) = (?, ?) AND ? = 1))");
-                data_binds.push(Value::Integer(c.time_ms));
-                data_binds.push(Value::Integer(c.id));
-                data_binds.push(Value::Integer(c.time_ms));
-                data_binds.push(Value::Integer(c.id));
-                data_binds.push(Value::Integer(shard_less));
-            }
-            None => {
-                data_where.push_str(" AND (TimeMs, id) < (?, ?)");
-                data_binds.push(Value::Integer(c.time_ms));
-                data_binds.push(Value::Integer(c.id));
-            }
-        }
+        // 先在 Rust 中裁定跨库同键是否可见。独立的上界让查询引擎可以用
+        // TimeMs 索引定位到游标，而不是每翻一页都从窗口末尾重扫。
+        let inclusive = c.shard.as_deref().is_some_and(|other| shard_id < other);
+        data_where.push_str(if inclusive {
+            " AND (TimeMs, id) <= (?, ?)"
+        } else {
+            " AND (TimeMs, id) < (?, ?)"
+        });
+        data_binds.push(Value::Integer(c.time_ms));
+        data_binds.push(Value::Integer(c.id));
     }
     data_binds.push(Value::Integer(limit + 1));
 
@@ -547,9 +540,18 @@ pub(crate) async fn query_records_multi_opts(
     params: &ListParams,
     with_total: bool,
 ) -> Result<(Vec<JsonValue>, Option<String>, i64, bool), DbError> {
-    let (where_sql, base_binds) = build_filters(params);
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
     let cursor = params.cursor.as_deref().and_then(parse_cursor);
+    let (where_sql, base_binds) = build_filters(params);
+    // Replace the range bound, rather than appending a second TimeMs <= ?:
+    // the planner may pick the original bound and repeatedly scan newer rows.
+    let (page_where, page_binds) = if let Some(c) = &cursor {
+        let mut page = params.clone();
+        page.to = Some(page.to.map_or(c.time_ms, |to| to.min(c.time_ms)));
+        build_filters(&page)
+    } else {
+        (where_sql.clone(), base_binds.clone())
+    };
 
     let mut all_shards: Vec<ShardInput> = Vec::with_capacity(archives.len() + 1);
     all_shards.push(ShardInput {
@@ -576,8 +578,8 @@ pub(crate) async fn query_records_multi_opts(
     let shard_futures = all_shards.iter().map(|shard| {
         query_shard(
             &shard.store,
-            &where_sql,
-            &base_binds,
+            &page_where,
+            &page_binds,
             cursor.as_ref(),
             limit,
             &shard.id,

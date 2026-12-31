@@ -459,6 +459,11 @@ impl Row {
         }
     }
 
+    /// Move owned column values out without cloning BLOBs.
+    pub(crate) fn into_values(self) -> Vec<Value> {
+        self.values
+    }
+
     fn idx_or_err(&self, name: &str) -> Result<usize, DbError> {
         self.index_of(name)
             .ok_or_else(|| DbError::Shape(format!("column '{name}' not found in row")))

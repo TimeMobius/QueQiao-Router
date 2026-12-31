@@ -299,19 +299,26 @@ pub async fn load_raw_payloads_from(
         );
         let params = batch.iter().copied().map(DbValue::Integer).collect();
         for row in store.query(&sql, params).await? {
-            let Ok(id) = row.get_i64(0) else {
+            let mut values = row.into_values().into_iter();
+            let (Some(DbValue::Integer(id)), Some(DbValue::Text(codec))) =
+                (values.next(), values.next())
+            else {
                 continue;
             };
-            let Ok(codec) = row.get_str(1) else {
-                continue;
+            let dict_id = match values.next() {
+                Some(DbValue::Text(v)) => Some(v),
+                _ => None,
             };
-            let dict_id = row.get_opt_str(2).ok().flatten().map(str::to_string);
-            let request = row.get_opt_blob(3).ok().flatten().map(|b| b.to_vec());
-            let response = row.get_opt_blob(4).ok().flatten().map(|b| b.to_vec());
+            let blob = |v| match v {
+                Some(DbValue::Blob(v)) => Some(v),
+                _ => None,
+            };
+            let request = blob(values.next());
+            let response = blob(values.next());
             result.insert(
                 id,
                 RawPayload {
-                    codec: codec.to_string(),
+                    codec,
                     dict_id,
                     request,
                     response,
