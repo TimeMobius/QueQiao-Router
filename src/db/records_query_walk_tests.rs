@@ -370,29 +370,56 @@ async fn export_prefers_ordered_index_only_for_multiple_types() {
             limit: Some(3),
             ..Default::default()
         };
-        let (filters, mut binds) = filters_for(&params, QueryMode::Export);
-        assert!(!build_filters(&params).0.contains("+Type"));
-        binds.push(Value::Integer(4));
-        let sql = format!("EXPLAIN QUERY PLAN SELECT {LIST_COLS} FROM records{filters} ORDER BY TimeMs DESC, id DESC LIMIT ?");
-        let plan = store
-            .query(sql, binds)
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| r.get_str(3).unwrap())
-            .collect::<Vec<_>>()
-            .join("; ");
-        eprintln!("{types}: {plan}");
-        assert!(plan.contains(index) && !plan.contains("SORTER"), "{plan}");
+        for mode in [QueryMode::Export, QueryMode::OrderedList] {
+            let (filters, mut binds) = filters_for(&params, mode);
+            assert!(!build_filters(&params).0.contains("+Type"));
+            binds.push(Value::Integer(4));
+            let sql = format!("EXPLAIN QUERY PLAN SELECT {LIST_COLS} FROM records{filters} ORDER BY TimeMs DESC, id DESC LIMIT ?");
+            let plan = store
+                .query(sql, binds)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get_str(3).unwrap())
+                .collect::<Vec<_>>()
+                .join("; ");
+            eprintln!("{types}: {plan}");
+            assert!(plan.contains(index) && !plan.contains("SORTER"), "{plan}");
+        }
         let mut seen = 0;
         loop {
-            let (expected, next, _, _) = query_records_multi(&store, &[], &params).await.unwrap();
+            let (expected, next, total, exact) =
+                query_records_multi(&store, &[], &params).await.unwrap();
+            let (items, active_next, active_total, active_exact) =
+                query_records_active(&store, &params).await.unwrap();
             let (actual, cursor, _, _) =
                 query_records_multi_opts(&store, &[], &params, QueryMode::Export)
                     .await
                     .unwrap();
             assert_eq!(actual, expected);
             assert_eq!(cursor, next);
+            assert_eq!(total, count as i64);
+            assert!(exact);
+            assert_eq!((active_total, active_exact), (total, exact));
+            assert_eq!(
+                active_next
+                    .as_deref()
+                    .and_then(parse_cursor)
+                    .map(|c| (c.time_ms, c.id)),
+                next.as_deref()
+                    .and_then(parse_cursor)
+                    .map(|c| (c.time_ms, c.id))
+            );
+            assert_eq!(
+                items,
+                expected
+                    .into_iter()
+                    .map(|mut item| {
+                        item.as_object_mut().unwrap().remove("shard");
+                        item
+                    })
+                    .collect::<Vec<_>>()
+            );
             seen += actual.len();
             assert!(seen <= count);
             if cursor.is_none() {
@@ -404,4 +431,26 @@ async fn export_prefers_ordered_index_only_for_multiple_types() {
     }
     drop(store);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn ordered_panel_filters_require_a_bounded_non_search_window() {
+    let mut params = ListParams {
+        type_: Some("chat.completions,responses".into()),
+        from: Some(100),
+        ..Default::default()
+    };
+    assert!(!filters_for(&params, QueryMode::OrderedList)
+        .0
+        .contains("+Type"));
+    params.to = Some(200);
+    let (ordered, binds) = filters_for(&params, QueryMode::OrderedList);
+    let (normal, original_binds) = build_filters(&params);
+    assert_eq!(ordered.replace("+Type", "Type"), normal);
+    assert_eq!(binds, original_binds);
+    params.q = Some("search".into());
+    assert_eq!(
+        filters_for(&params, QueryMode::OrderedList),
+        build_filters(&params)
+    );
 }

@@ -15,13 +15,16 @@ use super::aggregation::{
     col_i64, col_text, merge_group_map, merge_histogram_maps, merge_summaries, metrics_from_row,
     percentile_ms, summary_from_row, Metrics, SummaryAgg,
 };
-use super::cache::{cache_get, cache_key, cache_put, internal};
+use super::cache::{
+    analysis_cache_get, analysis_cache_key, analysis_cache_put, cache_get, cache_key, cache_put,
+    internal,
+};
 use super::log_scan::scan_error_logs;
 use super::optimized::fetch_optimized;
 use super::params::{
     clamp_page, clamp_page_size, clamp_top, dimension_expr, effective_interval, metric_value,
     order_metric, resolve_range, to_list_params, AnalysisParams, COUNT_CAP, DEFAULT_DIM_EXPR,
-    DISTINCT_CAP, GROUP_CAP, LATENCY_COL, MAX_BUCKETS, TTFT_COL, UNKNOWN,
+    DISTINCT_CAP, GROUP_CAP, LATENCY_COL, MAX_BUCKETS, TOP_LIMIT_MAX, TTFT_COL, UNKNOWN,
 };
 use super::rollup;
 use super::shards::{
@@ -33,11 +36,23 @@ pub async fn analysis(
     State(app_state): State<Arc<AppState>>,
     Query(params): Query<AnalysisParams>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    if let Some(key) = analysis_cache_key(&params) {
+        let aggregate = match analysis_cache_get(&key) {
+            Some(cached) => cached,
+            None => {
+                let built = Arc::new(build_analysis(&app_state, &params).await?);
+                analysis_cache_put(key, Arc::clone(&built));
+                built
+            }
+        };
+        return Ok(Json(aggregate.render(&params)));
+    }
+
     let key = cache_key(&params, "analysis");
     if let Some(cached) = cache_get(&key) {
         return Ok(Json(cached));
     }
-    let value = build_analysis(&app_state, &params).await?;
+    let value = build_analysis(&app_state, &params).await?.render(&params);
     cache_put(key, value.clone());
     Ok(Json(value))
 }
@@ -45,7 +60,7 @@ pub async fn analysis(
 async fn build_analysis(
     app_state: &Arc<AppState>,
     p: &AnalysisParams,
-) -> Result<Value, (StatusCode, String)> {
+) -> Result<AnalysisAggregate, (StatusCode, String)> {
     let (from, to) = resolve_range(p);
     let (interval, interval_warning) = effective_interval(p.interval.as_deref(), from, to);
 
@@ -242,69 +257,10 @@ async fn build_analysis(
         trend.drain(..drop);
     }
 
-    // 维度
-    let mut dim_capped = false;
-    let per_shard_dims: Vec<Vec<(String, Metrics)>> = per_shard_dims
-        .into_iter()
-        .map(|mut values| {
-            if values.len() > GROUP_CAP {
-                dim_capped = true;
-                values.truncate(GROUP_CAP);
-            }
-            values
-        })
-        .collect();
-    let mut groups: Vec<(String, Metrics)> = merge_group_map(per_shard_dims).into_iter().collect();
-    let order = order_metric(p.order_by.as_deref().unwrap_or("requests"));
-    groups.sort_by(|a, b| {
-        metric_value(&b.1, order)
-            .cmp(&metric_value(&a.1, order))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    // Top 取排序前的完整合并集合，始终按 requests 降序。
-    let top_limit = clamp_top(p.top_limit);
-    let mut top_sorted = groups.clone();
-    top_sorted.sort_by(|a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)));
-    let top: Vec<Value> = top_sorted
-        .into_iter()
-        .take(top_limit)
-        .map(|(name, m)| json!({"name": name, "value": m.requests}))
-        .collect();
-
-    let total_all = groups.len() as i64;
-    let mut total_exact = true;
+    let (groups, dim_capped) = merge_dimensions(per_shard_dims);
     if dim_capped {
         warnings.push(format!("dimension groups capped at {GROUP_CAP} per shard"));
-        total_exact = false;
     }
-    if total_all > COUNT_CAP {
-        groups.truncate(COUNT_CAP as usize);
-        total_exact = false;
-    }
-
-    let page = clamp_page(p.page);
-    let page_size = clamp_page_size(p.page_size);
-    let start = page.saturating_sub(1).saturating_mul(page_size);
-    let start = usize::try_from(start).unwrap_or(usize::MAX);
-    let items: Vec<Value> = groups
-        .iter()
-        .skip(start)
-        .take(page_size as usize)
-        .map(|(name, m)| {
-            json!({
-                "name": name,
-                "requests": m.requests,
-                "success": m.success,
-                "errors": m.errors,
-                "promptTokens": m.prompt_tokens,
-                "completionTokens": m.completion_tokens,
-                "totalTokens": m.total_tokens,
-                "avgLatencyMs": m.avg_latency(),
-                "avgTtftMs": m.avg_ttft(),
-            })
-        })
-        .collect();
 
     let trend_json: Vec<Value> = trend
         .iter()
@@ -328,7 +284,7 @@ async fn build_analysis(
     let db_errors = summary.metrics.errors;
     let log_errors = log_scan.total_error_entries;
 
-    Ok(json!({
+    let common = json!({
         "from": from,
         "to": to,
         "interval": interval,
@@ -357,14 +313,274 @@ async fn build_analysis(
             },
         },
         "trend": trend_json,
-        "dimensions": {
-            "name": dim,
+    });
+    Ok(AnalysisAggregate::new(common, groups, dim_capped))
+}
+
+fn merge_dimensions(
+    mut per_shard_dims: Vec<Vec<(String, Metrics)>>,
+) -> (Vec<(String, Metrics)>, bool) {
+    let mut capped = false;
+    for groups in &mut per_shard_dims {
+        capped |= groups.len() > GROUP_CAP;
+        groups.truncate(GROUP_CAP);
+    }
+    (
+        merge_group_map(per_shard_dims).into_iter().collect(),
+        capped,
+    )
+}
+
+pub(super) struct AnalysisAggregate {
+    common: Value,
+    groups: Vec<(String, Metrics)>,
+    top: Vec<Value>,
+    dim_capped: bool,
+}
+
+impl AnalysisAggregate {
+    fn new(common: Value, groups: Vec<(String, Metrics)>, dim_capped: bool) -> Self {
+        // Top is independent of page order and the merged dimension count cap.
+        let top = sorted_group_prefix(&groups, "requests", TOP_LIMIT_MAX as usize)
+            .into_iter()
+            .map(|(name, m)| json!({"name": name, "value": m.requests}))
+            .collect();
+        Self {
+            common,
+            groups,
+            top,
+            dim_capped,
+        }
+    }
+
+    pub(super) fn estimated_size(&self) -> usize {
+        fn json_heap_size(value: &Value) -> usize {
+            match value {
+                Value::String(s) => s.capacity(),
+                Value::Array(a) => {
+                    a.capacity() * size_of::<Value>() + a.iter().map(json_heap_size).sum::<usize>()
+                }
+                Value::Object(o) => o
+                    .iter()
+                    .map(|(k, v)| {
+                        2 * size_of::<(String, Value)>() + k.capacity() + json_heap_size(v)
+                    })
+                    .sum(),
+                _ => 0,
+            }
+        }
+
+        size_of::<Self>()
+            + self.groups.capacity() * size_of::<(String, Metrics)>()
+            + self
+                .groups
+                .iter()
+                .map(|(name, _)| name.capacity())
+                .sum::<usize>()
+            + self.top.capacity() * size_of::<Value>()
+            + self.top.iter().map(json_heap_size).sum::<usize>()
+            + json_heap_size(&self.common)
+    }
+
+    fn render(&self, p: &AnalysisParams) -> Value {
+        let total_all = self.groups.len();
+        let total = total_all.min(COUNT_CAP as usize);
+        let page = clamp_page(p.page);
+        let page_size = clamp_page_size(p.page_size);
+        let start = page.saturating_sub(1).saturating_mul(page_size);
+        let start = usize::try_from(start).unwrap_or(usize::MAX);
+        let items: Vec<Value> = if start < total {
+            let end = (start + page_size as usize).min(total);
+            let order = order_metric(p.order_by.as_deref().unwrap_or("requests"));
+            sorted_group_prefix(&self.groups, order, end)
+                .into_iter()
+                .skip(start)
+                .map(|(name, m)| {
+                    json!({
+                        "name": name,
+                        "requests": m.requests,
+                        "success": m.success,
+                        "errors": m.errors,
+                        "promptTokens": m.prompt_tokens,
+                        "completionTokens": m.completion_tokens,
+                        "totalTokens": m.total_tokens,
+                        "avgLatencyMs": m.avg_latency(),
+                        "avgTtftMs": m.avg_ttft(),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut value = self.common.clone();
+        value["dimensions"] = json!({
+            "name": self.common["dimension"],
             "page": page,
             "pageSize": page_size,
-            "total": total_all.min(COUNT_CAP),
-            "totalExact": total_exact,
+            "total": total,
+            "totalExact": !self.dim_capped && total_all <= total,
             "items": items,
-        },
-        "top": top,
-    }))
+        });
+        value["top"] =
+            Value::Array(self.top[..self.top.len().min(clamp_top(p.top_limit))].to_vec());
+        value
+    }
+}
+
+fn sorted_group_prefix<'a>(
+    groups: &'a [(String, Metrics)],
+    order: &str,
+    end: usize,
+) -> Vec<&'a (String, Metrics)> {
+    let mut ranked: Vec<_> = groups.iter().collect();
+    let compare = |a: &&(String, Metrics), b: &&(String, Metrics)| {
+        metric_value(&b.1, order)
+            .cmp(&metric_value(&a.1, order))
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    if end < ranked.len() {
+        ranked.select_nth_unstable_by(end, compare);
+        ranked.truncate(end);
+    }
+    ranked.sort_unstable_by(compare);
+    ranked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(name: &str, requests: i64, errors: i64, tokens: i64) -> (String, Metrics) {
+        (
+            name.to_string(),
+            Metrics {
+                requests,
+                errors,
+                total_tokens: tokens,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn fixed_window_aggregate_renders_different_orders_pages_and_top_limits() {
+        let first = AnalysisParams {
+            from: Some(123_456),
+            to: Some(234_567),
+            page_size: Some(1),
+            top_limit: Some(1),
+            ..Default::default()
+        };
+        let common = json!({
+            "dimension": "model",
+            "warnings": ["interval warning", "archive warning"],
+            "summary": {"requests": 23},
+            "trend": [{"label": "sample"}],
+        });
+        let aggregate = Arc::new(AnalysisAggregate::new(
+            common.clone(),
+            vec![
+                group("c", 3, 3, 900),
+                group("b", 10, 8, 42),
+                group("a", 10, 7, 12),
+            ],
+            false,
+        ));
+        let first_key = analysis_cache_key(&first).unwrap();
+        analysis_cache_put(first_key, Arc::clone(&aggregate));
+        let rendered = aggregate.render(&first);
+        assert_eq!(rendered["dimensions"]["items"][0]["name"], "a");
+        assert_eq!(rendered["dimensions"]["total"], 3);
+        assert_eq!(rendered["dimensions"]["totalExact"], true);
+        assert_eq!(rendered["top"], json!([{"name": "a", "value": 10}]));
+
+        let second = AnalysisParams {
+            order_by: Some("tokens".into()),
+            page: Some(2),
+            top_limit: Some(2),
+            ..first
+        };
+        let cached = analysis_cache_get(&analysis_cache_key(&second).unwrap()).unwrap();
+        assert!(Arc::ptr_eq(&aggregate, &cached));
+        let rendered = cached.render(&second);
+        assert_eq!(rendered["dimensions"]["items"][0]["name"], "b");
+        assert_eq!(rendered["dimensions"]["page"], 2);
+        assert_eq!(
+            rendered["top"],
+            json!([{"name": "a", "value": 10}, {"name": "b", "value": 10}])
+        );
+        for name in ["dimension", "warnings", "summary", "trend"] {
+            assert_eq!(rendered[name], common[name]);
+        }
+    }
+
+    #[test]
+    fn oversized_aggregate_renders_but_is_not_retained() {
+        let params = AnalysisParams {
+            from: Some(345_678),
+            to: Some(456_789),
+            ..Default::default()
+        };
+        let key = analysis_cache_key(&params).unwrap();
+        let long_name = "a".repeat(3 * 1024 * 1024);
+        let aggregate = Arc::new(AnalysisAggregate::new(
+            json!({"dimension": "model"}),
+            vec![group(&long_name, 1, 0, 0)],
+            false,
+        ));
+        analysis_cache_put(key.clone(), Arc::clone(&aggregate));
+        assert!(analysis_cache_get(&key).is_none());
+        let rendered = aggregate.render(&params);
+        assert_eq!(rendered["dimensions"]["items"][0]["name"], long_name);
+    }
+
+    #[test]
+    fn group_caps_preserve_per_shard_warning_state_and_order_specific_count_limit() {
+        let mut first_shard: Vec<_> = (0..GROUP_CAP)
+            .map(|i| group(&format!("a-{i:04}"), 2, 1, 0))
+            .collect();
+        first_shard.push(group("discarded", 2, 1, 0));
+        let (groups, shard_capped) = merge_dimensions(vec![first_shard]);
+        assert_eq!(groups.len(), GROUP_CAP);
+        assert!(!groups.iter().any(|(name, _)| name == "discarded"));
+        assert!(shard_capped);
+        let warning = format!("dimension groups capped at {GROUP_CAP} per shard");
+        let aggregate = AnalysisAggregate::new(
+            json!({"dimension": "model", "warnings": [warning]}),
+            groups,
+            shard_capped,
+        );
+        let rendered = aggregate.render(&AnalysisParams::default());
+        assert_eq!(rendered["dimensions"]["total"], GROUP_CAP);
+        assert_eq!(rendered["dimensions"]["totalExact"], false);
+        assert_eq!(rendered["warnings"], json!([warning]));
+
+        let mut groups: Vec<_> = (0..COUNT_CAP)
+            .map(|i| group(&format!("b-{i:04}"), 2, 1, 0))
+            .collect();
+        // This group falls outside the count cap in error order, but must still lead Top.
+        groups.push(group("request-leader", 99, 0, 0));
+        let aggregate = AnalysisAggregate::new(json!({"dimension": "model"}), groups, false);
+        let params = AnalysisParams {
+            order_by: Some("errors".into()),
+            page: Some(COUNT_CAP),
+            page_size: Some(1),
+            top_limit: Some(0),
+            ..Default::default()
+        };
+        let rendered = aggregate.render(&params);
+        assert_eq!(rendered["dimensions"]["total"], COUNT_CAP);
+        assert_eq!(rendered["dimensions"]["totalExact"], false);
+        assert_eq!(rendered["dimensions"]["items"][0]["name"], "b-9999");
+        assert_eq!(
+            rendered["top"],
+            json!([{"name": "request-leader", "value": 99}])
+        );
+        let rendered = aggregate.render(&AnalysisParams {
+            page: Some(i64::MAX),
+            ..params
+        });
+        assert_eq!(rendered["dimensions"]["items"], json!([]));
+    }
 }

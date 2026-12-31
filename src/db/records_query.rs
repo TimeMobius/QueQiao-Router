@@ -380,6 +380,7 @@ pub(crate) fn build_filters(p: &ListParams) -> (String, Vec<Value>) {
 pub(crate) enum QueryMode {
     List,
     Export,
+    OrderedList,
 }
 
 fn filters_for(p: &ListParams, mode: QueryMode) -> (String, Vec<Value>) {
@@ -398,7 +399,8 @@ fn filters_for(p: &ListParams, mode: QueryMode) -> (String, Vec<Value>) {
         // 多值 IN 若走 (Type, TimeMs)，Turso 会按类型扫描再排序。
         // 一元 + 让 Type 只作过滤（此列与绑定值均为文本），优先按时间索引
         // 顺序读取；不硬绑索引名，保留全文检索和单类型的原计划。
-        let prefer_time = mode == QueryMode::Export
+        let prefer_time = (mode == QueryMode::Export
+            || (mode == QueryMode::OrderedList && p.from.is_some() && p.to.is_some()))
             && p.q.as_deref().is_none_or(|q| q.trim().is_empty())
             && split_multi(v).len() > 1;
         push_exact(
@@ -509,7 +511,7 @@ async fn query_shard(
     cursor: Option<&CursorKey>,
     limit: i64,
     shard_id: &str,
-) -> Result<Vec<(i64, i64, String, JsonValue)>, DbError> {
+) -> Result<Vec<(i64, i64, String, Row)>, DbError> {
     let mut data_where = where_sql.to_string();
     let mut data_binds: Vec<Value> = binds.to_vec();
     if let Some(c) = cursor {
@@ -532,11 +534,11 @@ async fn query_shard(
     let rows = store.query(&data_sql, data_binds).await?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let (Some(time_ms), Some(id)) = (int(row, "TimeMs"), int(row, "id")) else {
+    for row in rows {
+        let (Some(time_ms), Some(id)) = (int(&row, "TimeMs"), int(&row, "id")) else {
             continue;
         };
-        out.push((time_ms, id, shard_id.to_string(), row_to_item(row)));
+        out.push((time_ms, id, shard_id.to_string(), row));
     }
     Ok(out)
 }
@@ -563,15 +565,19 @@ pub(crate) async fn query_records_multi_opts(
 ) -> Result<(Vec<JsonValue>, Option<String>, i64, bool), DbError> {
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
     let cursor = params.cursor.as_deref().and_then(parse_cursor);
-    let (where_sql, base_binds) = filters_for(params, mode);
+    let page_mode = if mode == QueryMode::List && params.from.is_some() && params.to.is_some() {
+        QueryMode::OrderedList
+    } else {
+        mode
+    };
     // Replace the range bound, rather than appending a second TimeMs <= ?:
     // the planner may pick the original bound and repeatedly scan newer rows.
     let (page_where, page_binds) = if let Some(c) = &cursor {
         let mut page = params.clone();
         page.to = Some(page.to.map_or(c.time_ms, |to| to.min(c.time_ms)));
-        filters_for(&page, mode)
+        filters_for(&page, page_mode)
     } else {
-        (where_sql.clone(), base_binds.clone())
+        filters_for(params, page_mode)
     };
 
     let mut all_shards: Vec<ShardInput> = Vec::with_capacity(archives.len() + 1);
@@ -582,6 +588,7 @@ pub(crate) async fn query_records_multi_opts(
     all_shards.extend(archives.iter().cloned());
 
     let (total, total_exact) = if mode == QueryMode::List {
+        let (where_sql, base_binds) = build_filters(params);
         let count_sql = format!("SELECT COUNT(*) FROM (SELECT 1 FROM records{where_sql} LIMIT ?)");
         let mut total_sum: i64 = 0;
         for shard in &all_shards {
@@ -608,7 +615,7 @@ pub(crate) async fn query_records_multi_opts(
     });
     let results = futures::future::join_all(shard_futures).await;
 
-    let mut rows: Vec<(i64, i64, String, JsonValue)> = Vec::new();
+    let mut rows: Vec<(i64, i64, String, Row)> = Vec::new();
     for result in results {
         rows.extend(result?);
     }
@@ -640,7 +647,8 @@ pub(crate) async fn query_records_multi_opts(
 
     let items: Vec<JsonValue> = rows
         .into_iter()
-        .map(|(_, _, shard, mut value)| {
+        .map(|(_, _, shard, row)| {
+            let mut value = row_to_item(&row);
             if let Some(object) = value.as_object_mut() {
                 object.insert("shard".to_string(), json!(shard));
             }
@@ -666,8 +674,19 @@ pub(crate) async fn query_records_active(
     let total: i64 = count_row.map(|r| r.get_i64(0).unwrap_or(0)).unwrap_or(0);
     let total_exact = total < COUNT_CAP;
 
-    let mut data_binds = base_binds;
-    let mut data_where = where_sql;
+    // 仅收紧数据页的范围，计数仍使用原始窗口与过滤条件。
+    let mut page = params.clone();
+    if let Some(c) = params.cursor.as_deref().and_then(parse_cursor) {
+        page.to = Some(page.to.map_or(c.time_ms, |to| to.min(c.time_ms)));
+    }
+    let (mut data_where, mut data_binds) = filters_for(
+        &page,
+        if params.from.is_some() && params.to.is_some() {
+            QueryMode::OrderedList
+        } else {
+            QueryMode::List
+        },
+    );
     with_cursor(&mut data_where, &mut data_binds, params.cursor.as_ref());
     data_binds.push(Value::Integer(limit + 1));
     let data_sql = format!(

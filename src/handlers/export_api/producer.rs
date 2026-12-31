@@ -193,7 +193,13 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
     let mut rows: usize = 0;
     let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut encoder: Option<ZstdEncoder> = if job.opts.compress_zstd {
-        zstd::stream::write::Encoder::new(Vec::new(), 3).ok()
+        match ZstdEncoder::new(Vec::new(), 3) {
+            Ok(enc) => Some(enc),
+            Err(error) => {
+                let _ = tx.send(Err(error)).await;
+                return;
+            }
+        }
     } else {
         None
     };
@@ -315,8 +321,11 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
             None => fetched.iter().map(|f| process_fetched(opts, f)).collect(),
         };
 
+        drop(fetched);
+
         // ── 阶段三：按原始顺序做去重判定 + 组装字节（串行）────────────
-        let mut buf = String::new();
+        let mut plain = Vec::new();
+        let mut rendered_bytes = 0usize;
         let mut rendered = 0usize;
         for outcome in outcomes {
             // 去重：只有触达去重步骤的记录才带 digest；按取数顺序“首条保留”
@@ -328,8 +337,18 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
             }
             match (outcome.line, outcome.skip) {
                 (Some(line), _) => {
-                    buf.push_str(&line);
-                    buf.push('\n');
+                    let bytes = line.as_bytes();
+                    if let Some(enc) = &mut encoder {
+                        if let Err(error) = enc.write_all(bytes).and_then(|()| enc.write_all(b"\n"))
+                        {
+                            let _ = tx.send(Err(error)).await;
+                            return;
+                        }
+                    } else {
+                        plain.extend_from_slice(bytes);
+                        plain.push(b'\n');
+                    }
+                    rendered_bytes += bytes.len() + 1;
                     rows += 1;
                     rendered += 1;
                 }
@@ -340,17 +359,26 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
             }
         }
 
-        sizer.observe(buf.len(), rendered);
+        sizer.observe(rendered_bytes, rendered);
 
-        if !buf.is_empty() {
-            let chunk = encode_chunk(&mut encoder, buf.as_bytes());
+        if rendered_bytes != 0 {
+            // 每批仍只 flush 一次，保持背压和单 zstd 帧；压缩时不再构建整批明文。
+            let chunk = if let Some(enc) = &mut encoder {
+                if let Err(error) = enc.flush() {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+                std::mem::take(enc.get_mut())
+            } else {
+                plain
+            };
             if !chunk.is_empty() {
                 if tx.send(Ok(Bytes::from(chunk))).await.is_err() {
                     tracing::info!(rows, "export client disconnected; stopping");
                     return;
                 }
             }
-            let wait = throttle.consume(buf.len());
+            let wait = throttle.consume(rendered_bytes);
             if !wait.is_zero() {
                 tokio::select! {
                     _ = tx.closed() => return,
@@ -372,16 +400,19 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
     });
     let mut line = serde_json::to_vec(&end).unwrap_or_default();
     line.push(b'\n');
-    let chunk = encode_chunk(&mut encoder, &line);
-    if !chunk.is_empty() {
-        let _ = tx.send(Ok(Bytes::from(chunk))).await;
-    }
-    if let Some(enc) = encoder {
-        if let Ok(tail) = enc.finish() {
-            if !tail.is_empty() {
-                let _ = tx.send(Ok(Bytes::from(tail))).await;
+    let tail = if let Some(mut enc) = encoder {
+        match enc.write_all(&line).and_then(|()| enc.finish()) {
+            Ok(tail) => tail,
+            Err(error) => {
+                let _ = tx.send(Err(error)).await;
+                return;
             }
         }
+    } else {
+        line
+    };
+    if tx.send(Ok(Bytes::from(tail))).await.is_err() {
+        return;
     }
     tracing::info!(rows, skipped = skipped_total, "export finished");
 }
@@ -624,21 +655,6 @@ fn is_turn_end_assistant(m: &Value) -> bool {
     m.get("role").and_then(Value::as_str) == Some("assistant")
 }
 
-fn encode_chunk(enc: &mut Option<ZstdEncoder>, data: &[u8]) -> Vec<u8> {
-    match enc {
-        None => data.to_vec(),
-        Some(e) => {
-            if e.write_all(data).is_err() {
-                return Vec::new();
-            }
-            if e.flush().is_err() {
-                return Vec::new();
-            }
-            std::mem::take(e.get_mut())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,7 +795,7 @@ mod tests {
             assert!(writer.enqueue(row).await);
         }
         writer.flush().await.unwrap();
-        let job = |limit, dedup| Job {
+        let job = |limit, dedup, compress_zstd| Job {
             active: store.clone(),
             archives: vec![],
             writer: writer.clone(),
@@ -792,14 +808,20 @@ mod tests {
             },
             opts: JobOptions {
                 page_limit: limit,
-                compress_zstd: true,
+                compress_zstd,
                 dedup,
                 ..test_options(2)
             },
         };
-        for (limit, dedup) in [(1, false), (5, false), (5, true)] {
+        let mut baseline = None;
+        for (limit, dedup, compressed) in [
+            (1, false, false),
+            (5, false, false),
+            (5, false, true),
+            (5, true, true),
+        ] {
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-            let (_, bytes) = tokio::join!(run(job(limit, dedup), tx), async {
+            let (_, bytes) = tokio::join!(run(job(limit, dedup, compressed), tx), async {
                 let mut bytes = Vec::new();
                 while let Some(b) = rx.recv().await {
                     bytes.extend_from_slice(&b.unwrap());
@@ -807,7 +829,11 @@ mod tests {
                 }
                 bytes
             });
-            let plain = zstd::decode_all(bytes.as_slice()).unwrap();
+            let plain = if compressed {
+                zstd::decode_all(bytes.as_slice()).unwrap()
+            } else {
+                bytes
+            };
             let mut lines: Vec<Value> = std::str::from_utf8(&plain)
                 .unwrap()
                 .lines()
@@ -817,6 +843,13 @@ mod tests {
             assert_eq!(end["_ctrl"], "end");
             assert_eq!(end["rows"], lines.len());
             assert_eq!(end["skipped"], if dedup { 8 } else { 0 });
+            if !dedup {
+                if let Some(expected) = &baseline {
+                    assert_eq!(&lines, expected);
+                } else {
+                    baseline = Some(lines.clone());
+                }
+            }
             let ids: Vec<_> = lines
                 .iter()
                 .map(|m| m["_meta"]["id"].as_i64().unwrap())
@@ -831,7 +864,7 @@ mod tests {
             );
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let mut slow = job(5, false);
+        let mut slow = job(5, false, true);
         slow.opts.throttle.base_bps = 1.0;
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(run(slow, tx), async move {
