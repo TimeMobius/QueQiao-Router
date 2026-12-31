@@ -33,14 +33,23 @@ jobs:
           override: true
           components: rustfmt, clippy
 
+      # Cargo.lock 不入库；先解析依赖，让缓存区分实际解析出的依赖版本。
+      - name: Resolve Cargo dependencies
+        run: cargo generate-lockfile
+
+      - name: Restore Cargo build cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Check Formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy Lint
-        run: cargo clippy
+        run: cargo clippy --locked
 
       - name: Run Tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
   build-and-push-docker:
     name: Build and Push Docker Image

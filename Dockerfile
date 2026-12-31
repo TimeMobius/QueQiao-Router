@@ -2,20 +2,36 @@
 # 固定工具链版本：rustc 1.100（stable 2026-11-09）起 allocator API 变化，
 # 依赖 turso_core 0.8.3 编译失败（E0308, DynVec::new_in）。请勿改回 rust:latest，
 # 移动标签会让 CI 镜像构建随上游工具链漂移而失败。
-FROM rust:1.96-bookworm AS builder
+FROM rust:1.96-bookworm AS chef
 
 WORKDIR /usr/src/app
-COPY . .
+RUN cargo install cargo-chef --version 0.1.73 --locked
 
-# 注入架构特定的 CPU 优化参数
-# 注意：这将生成针对特定 CPU (Zen4 / Kunpeng 920) 优化的二进制文件
-# 如果运行环境不支持这些指令集，程序将无法启动 (Illegal Instruction)
-    ARG TARGETARCH
-    RUN case "$TARGETARCH" in \
-          "amd64") export RUSTFLAGS="-C target-cpu=x86-64-v3" ;; \
-          "arm64") export RUSTFLAGS="-C target-cpu=tsv110" ;; \
-        esac && \
-        cargo build --release
+FROM chef AS planner
+COPY Cargo.* build.rs ./
+COPY src ./src
+# CI 不提交 Cargo.lock；在此解析，本次构建的依赖层和最终编译使用同一份解析结果。
+RUN if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi && \
+    cargo chef prepare --recipe-path /tmp/recipe.json
+
+FROM chef AS builder
+ARG TARGETARCH
+# 两次编译使用相同的 CPU 参数；这些二进制要求部署机器支持相应指令集。
+RUN case "$TARGETARCH" in \
+      amd64) flags='-C target-cpu=x86-64-v3' ;; \
+      arm64) flags='-C target-cpu=tsv110' ;; \
+    esac && printf 'export RUSTFLAGS="%s"\n' "$flags" > /tmp/target-cpu.env
+
+# recipe 屏蔽本地包版本，不因源码变动或发布版本号递增而重编依赖。
+COPY --from=planner /tmp/recipe.json /tmp/recipe.json
+RUN . /tmp/target-cpu.env && cargo chef cook --release --locked --recipe-path /tmp/recipe.json
+
+COPY --from=planner /usr/src/app/Cargo.toml /usr/src/app/Cargo.lock ./
+COPY build.rs ./
+COPY src ./src
+COPY web ./web
+RUN . /tmp/target-cpu.env && cargo build --release --locked
+
 # Runtime Stage
 FROM debian:bookworm-slim
 
