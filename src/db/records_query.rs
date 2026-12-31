@@ -373,6 +373,16 @@ fn status_values(raw: &str) -> Vec<i64> {
 }
 
 pub(crate) fn build_filters(p: &ListParams) -> (String, Vec<Value>) {
+    filters_for(p, QueryMode::List)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryMode {
+    List,
+    Export,
+}
+
+fn filters_for(p: &ListParams, mode: QueryMode) -> (String, Vec<Value>) {
     let mut sql = String::from(" WHERE 1=1");
     let mut binds: Vec<Value> = Vec::new();
 
@@ -385,7 +395,18 @@ pub(crate) fn build_filters(p: &ListParams) -> (String, Vec<Value>) {
         binds.push(Value::Integer(v));
     }
     if let Some(v) = p.type_.as_ref() {
-        push_exact(&mut sql, &mut binds, "Type", Some(v));
+        // 多值 IN 若走 (Type, TimeMs)，Turso 会按类型扫描再排序。
+        // 一元 + 让 Type 只作过滤（此列与绑定值均为文本），优先按时间索引
+        // 顺序读取；不硬绑索引名，保留全文检索和单类型的原计划。
+        let prefer_time = mode == QueryMode::Export
+            && p.q.as_deref().is_none_or(|q| q.trim().is_empty())
+            && split_multi(v).len() > 1;
+        push_exact(
+            &mut sql,
+            &mut binds,
+            if prefer_time { "+Type" } else { "Type" },
+            Some(v),
+        );
     }
     if let Some(v) = p.model.as_ref() {
         push_prefix_nocase(&mut sql, &mut binds, "Model", Some(v));
@@ -527,7 +548,7 @@ pub(crate) async fn query_records_multi(
     archives: &[ShardInput],
     params: &ListParams,
 ) -> Result<(Vec<JsonValue>, Option<String>, i64, bool), DbError> {
-    query_records_multi_opts(active, archives, params, true).await
+    query_records_multi_opts(active, archives, params, QueryMode::List).await
 }
 
 /// 与 [`query_records_multi`] 相同，但可跳过每分片的总数统计。
@@ -538,17 +559,17 @@ pub(crate) async fn query_records_multi_opts(
     active: &Arc<AuditStore>,
     archives: &[ShardInput],
     params: &ListParams,
-    with_total: bool,
+    mode: QueryMode,
 ) -> Result<(Vec<JsonValue>, Option<String>, i64, bool), DbError> {
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
     let cursor = params.cursor.as_deref().and_then(parse_cursor);
-    let (where_sql, base_binds) = build_filters(params);
+    let (where_sql, base_binds) = filters_for(params, mode);
     // Replace the range bound, rather than appending a second TimeMs <= ?:
     // the planner may pick the original bound and repeatedly scan newer rows.
     let (page_where, page_binds) = if let Some(c) = &cursor {
         let mut page = params.clone();
         page.to = Some(page.to.map_or(c.time_ms, |to| to.min(c.time_ms)));
-        build_filters(&page)
+        filters_for(&page, mode)
     } else {
         (where_sql.clone(), base_binds.clone())
     };
@@ -560,7 +581,7 @@ pub(crate) async fn query_records_multi_opts(
     });
     all_shards.extend(archives.iter().cloned());
 
-    let (total, total_exact) = if with_total {
+    let (total, total_exact) = if mode == QueryMode::List {
         let count_sql = format!("SELECT COUNT(*) FROM (SELECT 1 FROM records{where_sql} LIMIT ?)");
         let mut total_sum: i64 = 0;
         for shard in &all_shards {

@@ -109,9 +109,10 @@ async fn export_cursor_deep_page_benchmark() {
             if optimized {
                 let mut params = base.clone();
                 params.cursor = Some(format_cursor(time, time, Some(ACTIVE_SHARD)));
-                let (items, _, _, _) = query_records_multi_opts(&store, &[], &params, false)
-                    .await
-                    .unwrap();
+                let (items, _, _, _) =
+                    query_records_multi_opts(&store, &[], &params, QueryMode::Export)
+                        .await
+                        .unwrap();
                 new_items.extend(items.iter().map(|item| item["id"].as_i64().unwrap()));
             } else {
                 let mut args = binds.clone();
@@ -334,4 +335,73 @@ async fn rotation_overlap_exposes_same_record_twice_so_export_must_dedup() {
     for p in [pa, pb] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+#[tokio::test]
+async fn export_prefers_ordered_index_only_for_multiple_types() {
+    let path = temp_db_path("export_plan");
+    let store = make_db(&path).await;
+    for (id, kind) in [
+        "chat.completions",
+        "responses",
+        "anthropic.messages",
+        "embeddings",
+    ]
+    .iter()
+    .cycle()
+    .take(16)
+    .enumerate()
+    {
+        insert(&store, id as i64 + 1, 100 + id as i64 / 3, kind).await;
+    }
+    for (types, index, count) in [
+        ("chat.completions", "idx_records_type_time", 4),
+        (
+            "chat.completions,anthropic.messages,responses",
+            "idx_records_time",
+            12,
+        ),
+    ] {
+        let mut params = ListParams {
+            from: Some(100),
+            to: Some(106),
+            type_: Some(types.into()),
+            model: Some("test-model".into()),
+            limit: Some(3),
+            ..Default::default()
+        };
+        let (filters, mut binds) = filters_for(&params, QueryMode::Export);
+        assert!(!build_filters(&params).0.contains("+Type"));
+        binds.push(Value::Integer(4));
+        let sql = format!("EXPLAIN QUERY PLAN SELECT {LIST_COLS} FROM records{filters} ORDER BY TimeMs DESC, id DESC LIMIT ?");
+        let plan = store
+            .query(sql, binds)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get_str(3).unwrap())
+            .collect::<Vec<_>>()
+            .join("; ");
+        eprintln!("{types}: {plan}");
+        assert!(plan.contains(index) && !plan.contains("SORTER"), "{plan}");
+        let mut seen = 0;
+        loop {
+            let (expected, next, _, _) = query_records_multi(&store, &[], &params).await.unwrap();
+            let (actual, cursor, _, _) =
+                query_records_multi_opts(&store, &[], &params, QueryMode::Export)
+                    .await
+                    .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(cursor, next);
+            seen += actual.len();
+            assert!(seen <= count);
+            if cursor.is_none() {
+                break;
+            }
+            params.cursor = cursor;
+        }
+        assert_eq!(seen, count);
+    }
+    drop(store);
+    let _ = std::fs::remove_file(path);
 }

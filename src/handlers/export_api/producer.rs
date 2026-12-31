@@ -8,7 +8,7 @@
 //!   且导出本就跑在独立 std 线程 + 独立 runtime 上，不占用网关转发 worker，
 //!   因此对主转发路径几乎无影响；
 //! - 有界 channel 提供背压；客户端断开 → `send` 失败 → 循环立即退出；
-//! - 每页开始前读一次审计写队列水位，按 [`AdaptiveThrottle`] 自适应降速。
+//! - 每批正文开始前读一次审计写队列水位，按 [`AdaptiveThrottle`] 自适应降速。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -23,14 +23,16 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::db::records::{load_raw_payloads_from, RawPayload};
-use crate::db::records_query::{query_records_multi_opts, ListParams, ShardInput};
+use crate::db::records_query::{query_records_multi_opts, ListParams, QueryMode, ShardInput};
 use crate::db::store::AuditStore;
 use crate::db::writer::AuditWriter;
 use crate::handlers::export_api::adapter::{
     adapt_with, estimate_tokens, normalized_tools, truncate, Adapted, ImagesMode, Options,
     ReasoningMode, Skip, TruncatePolicy,
 };
-use crate::handlers::export_api::throttle::{AdaptiveThrottle, Level, PageSizer, ThrottleConfig};
+use crate::handlers::export_api::throttle::{
+    AdaptiveThrottle, Level, PageSizer, ThrottleConfig, TARGET_PAGE_BYTES,
+};
 
 type ZstdEncoder = zstd::stream::write::Encoder<'static, Vec<u8>>;
 
@@ -137,6 +139,26 @@ struct Outcome {
     digest: Option<[u8; 32]>,
 }
 
+// 元数据页允许取满 limit；正文按输入体积和上批输出体积双重约束。
+// 旧记录字节数可能缺失，另设行数上限；单条超预算时也必须前进。
+const MAX_PAYLOAD_ROWS: i64 = 64;
+
+fn batch_len(items: &[Value], sizer: &PageSizer) -> usize {
+    let mut bytes = 0u64;
+    let mut len = 0;
+    for item in items.iter().take(sizer.limit() as usize) {
+        let size = |k: &str| item.get(k).and_then(Value::as_u64).unwrap_or(0);
+        bytes = bytes
+            .saturating_add(size("requestBytes"))
+            .saturating_add(size("responseBytes"));
+        if len > 0 && bytes > TARGET_PAGE_BYTES as u64 {
+            break;
+        }
+        len += 1;
+    }
+    len
+}
+
 async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
     let started = Instant::now();
     let mut stores: HashMap<String, Arc<AuditStore>> = HashMap::new();
@@ -163,8 +185,9 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
     };
 
     let mut throttle = AdaptiveThrottle::new(job.opts.throttle.clone());
-    // 单页行数按实测行体积自适应，避免一页渲染出上百 MB
-    let mut sizer = PageSizer::new(job.opts.page_limit);
+    let mut sizer = PageSizer::new(job.opts.page_limit.min(MAX_PAYLOAD_ROWS));
+    let mut page = Vec::new();
+    let mut offset = 0;
     let mut cursor: Option<String> = None;
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
     let mut rows: usize = 0;
@@ -176,6 +199,12 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
     };
 
     loop {
+        if tx.is_closed() {
+            return;
+        }
+        if offset == page.len() && !page.is_empty() && cursor.is_none() {
+            break;
+        }
         match throttle.observe(&job.writer.snapshot()) {
             Level::Slowed => tracing::warn!(
                 rate_bps = throttle.rate() as u64,
@@ -188,23 +217,37 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
             Level::Steady => {}
         }
 
-        let params = ListParams {
-            cursor: cursor.clone(),
-            limit: Some(sizer.limit()),
-            ..job.list.clone()
-        };
-        // 导出不使用 total，跳过每分片 COUNT(*)（冷归档上是索引扫描）
-        let (items, next, _, _) =
-            match query_records_multi_opts(&job.active, &job.archives, &params, false).await {
-                Ok(v) => v,
+        if offset == page.len() {
+            // 先释放上页；只在本页所有正文批次发出后才推进游标。
+            page.clear();
+            let params = ListParams {
+                cursor: cursor.take(),
+                limit: Some(job.opts.page_limit),
+                ..job.list.clone()
+            };
+            match query_records_multi_opts(&job.active, &job.archives, &params, QueryMode::Export)
+                .await
+            {
+                Ok((items, next, _, _)) => {
+                    if items.is_empty() {
+                        break;
+                    }
+                    page = items;
+                    cursor = next;
+                    offset = 0;
+                }
                 Err(error) => {
                     tracing::error!(%error, "export query failed; aborting without end marker");
                     return;
                 }
-            };
-        if items.is_empty() {
-            break;
+            }
         }
+        if tx.is_closed() {
+            return;
+        }
+        let n = batch_len(&page[offset..], &sizer);
+        let items = &page[offset..offset + n];
+        offset += n;
 
         // ── 阶段一：DB 读（串行批量读取）────────────────────────────────
         // 每个 shard 每批最多发起 ceil(行数/400) 次查询，而不是逐条 query_one；
@@ -249,10 +292,9 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(%error, shard, "export payload batch query failed");
-                    for (index, _) in indexed_ids {
-                        fetched_slots[index] = Some(Fetched::Skip(Skip::NoPayload));
-                    }
+                    // 查询失败不能伪装成整批正文缺失，否则客户端会把缺行的导出当成功。
+                    tracing::error!(%error, shard, "export payload batch failed; aborting without end marker");
+                    return;
                 }
             }
         }
@@ -310,17 +352,11 @@ async fn run(job: Job, tx: Sender<Result<Bytes, std::io::Error>>) {
             }
             let wait = throttle.consume(buf.len());
             if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
-        }
-
-        if tx.is_closed() {
-            tracing::info!(rows, "export client disconnected; stopping");
-            return;
-        }
-        match next {
-            Some(c) => cursor = Some(c),
-            None => break,
         }
     }
 
@@ -681,9 +717,8 @@ mod tests {
         }
     }
 
-    /// 用给定线程数把一批已取数的记录归一化，返回 (成功行, 行内容 sha 汇总, 耗时)。
-    fn run_batch(recs: &[Fetched], workers: usize) -> (usize, u64, Duration) {
-        let opts = JobOptions {
+    fn test_options(workers: usize) -> JobOptions {
+        JobOptions {
             meta_inline: true,
             truncate_policy: Some(TruncatePolicy::KeepLastTurns),
             max_context_tokens: 160_000,
@@ -697,7 +732,122 @@ mod tests {
             page_limit: 500,
             workers,
             throttle: ThrottleConfig::default(),
+        }
+    }
+
+    #[test]
+    fn payload_batch_budget_and_progress() {
+        let sizer = PageSizer::new(MAX_PAYLOAD_ROWS);
+        let rows = [
+            json!({"requestBytes": TARGET_PAGE_BYTES-1,"responseBytes":1}),
+            json!({"requestBytes":1}),
+            json!({"requestBytes":u64::MAX}),
+        ];
+        assert_eq!(batch_len(&rows, &sizer), 1);
+        assert_eq!(batch_len(&rows[1..], &sizer), 1);
+        assert_eq!(batch_len(&rows[2..], &sizer), 1);
+        assert_eq!(batch_len(&vec![json!({}); 500], &sizer), 64);
+        assert_eq!(batch_len(&[], &sizer), 0);
+    }
+
+    #[tokio::test]
+    async fn export_batches_preserve_order_dedup_and_stream_end() {
+        let path = std::env::temp_dir().join(format!(
+            "qq-export-batches-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = AuditStore::open(&path, false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let writer = AuditWriter::start(store.clone(), WriterConfig::default())
+            .await
+            .unwrap();
+        for id in 0..9 {
+            let mut row = item(id);
+            // 避免基准用的连续重复字符被当作内嵌图片。
+            row.payload.as_mut().unwrap().request = compress(
+                json!({"messages":[{"role":"user","content":"hello world! ".repeat(4000)}]})
+                    .to_string()
+                    .as_bytes(),
+            );
+            // 每两条形成一个处理批次，所有请求体相同，跨页验证首条保留。
+            row.record.request_bytes = 3 * 1024 * 1024;
+            assert!(writer.enqueue(row).await);
+        }
+        writer.flush().await.unwrap();
+        let job = |limit, dedup| Job {
+            active: store.clone(),
+            archives: vec![],
+            writer: writer.clone(),
+            export_id: "batch-test".into(),
+            list: ListParams {
+                from: Some(1_792_700_000_000),
+                to: Some(1_792_700_000_010),
+                type_: Some("chat.completions,anthropic.messages,responses".into()),
+                ..Default::default()
+            },
+            opts: JobOptions {
+                page_limit: limit,
+                compress_zstd: true,
+                dedup,
+                ..test_options(2)
+            },
         };
+        for (limit, dedup) in [(1, false), (5, false), (5, true)] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let (_, bytes) = tokio::join!(run(job(limit, dedup), tx), async {
+                let mut bytes = Vec::new();
+                while let Some(b) = rx.recv().await {
+                    bytes.extend_from_slice(&b.unwrap());
+                    tokio::task::yield_now().await;
+                }
+                bytes
+            });
+            let plain = zstd::decode_all(bytes.as_slice()).unwrap();
+            let mut lines: Vec<Value> = std::str::from_utf8(&plain)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let end = lines.pop().unwrap();
+            assert_eq!(end["_ctrl"], "end");
+            assert_eq!(end["rows"], lines.len());
+            assert_eq!(end["skipped"], if dedup { 8 } else { 0 });
+            let ids: Vec<_> = lines
+                .iter()
+                .map(|m| m["_meta"]["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                ids,
+                if dedup {
+                    vec![9]
+                } else {
+                    (1..=9).rev().collect()
+                }
+            );
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut slow = job(5, false);
+        slow.opts.throttle.base_bps = 1.0;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(run(slow, tx), async move {
+                assert!(rx.recv().await.is_some());
+                drop(rx);
+            });
+        })
+        .await
+        .expect("disconnect must interrupt throttle sleep");
+        drop((writer, store));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 用给定线程数把一批已取数的记录归一化，返回 (成功行, 行内容 sha 汇总, 耗时)。
+    fn run_batch(recs: &[Fetched], workers: usize) -> (usize, u64, Duration) {
+        let opts = test_options(workers);
         let pool = (workers > 1).then(|| {
             Arc::new(
                 rayon::ThreadPoolBuilder::new()
